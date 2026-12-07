@@ -37,7 +37,7 @@ if errorlevel 1 exit /b 1
 echo [5/7] link
 link /nologo /OUT:"%DIST%\AutoTyper.exe" /SUBSYSTEM:WINDOWS /MACHINE:X64 /OPT:REF /OPT:ICF /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /MANIFEST:NO ^
   "%OBJ%\main.obj" "%OBJ%\typing.obj" "%OBJ%\textfmt.obj" "%OBJ%\app.res" ^
-  user32.lib gdi32.lib msimg32.lib comdlg32.lib comctl32.lib shell32.lib advapi32.lib winmm.lib
+  user32.lib gdi32.lib gdiplus.lib msimg32.lib comdlg32.lib comctl32.lib shell32.lib advapi32.lib winmm.lib
 if errorlevel 1 exit /b 1
 
 echo [6/7] test host

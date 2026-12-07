@@ -40,6 +40,7 @@ struct TypingOptions {
     bool     forceEnglish  = false;  // 请求目标窗口切换英文布局
     bool     restoreLayout = false;  // 注入后恢复原布局
     bool     checkUipi     = true;   // 预检前台窗口完整性级别
+    bool     enterAfter    = false;  // 全部输入完成后自动补按一次回车
     HumanizeOptions humanize;
 };
 

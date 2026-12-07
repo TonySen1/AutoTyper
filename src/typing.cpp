@@ -352,6 +352,12 @@ TypingReport TypeText(const std::wstring& text, const TypingOptions& opts,
     timeBeginPeriod(1);
 
     std::vector<TypingUnit> units = BuildUnits(text);
+    if (opts.enterAfter) {
+        TypingUnit u;
+        u.kind = TypingUnit::VirtualKey;
+        u.vk = VK_RETURN;
+        units.push_back(u);
+    }
     const int batchLimit = AutoBatchChars(opts);
     const bool humanize = opts.humanize.enabled;
 
