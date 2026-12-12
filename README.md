@@ -4,7 +4,8 @@
 
 单文件可执行程序，无运行时依赖，下载即用。
 
-![AutoTyper 主界面](assets/screenshot-main.png)
+<img width="764" height="591" alt="screenshot-main" src="https://github.com/user-attachments/assets/ecbd07e1-0360-44ca-84ac-a0dcbdb8020a" />
+
 
 ## 特性
 
