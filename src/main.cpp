@@ -2845,7 +2845,7 @@ static void CreateControls(HWND hWnd)
         WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
         0, 0, 0, 0, hWnd, (HMENU)IDC_BTN_SETTINGS, g_hInst, nullptr);
 
-    g_hRepo = CreateWindowExW(0, L"STATIC", L"v1.1.1",
+    g_hRepo = CreateWindowExW(0, L"STATIC", L"v1.1.2",
         WS_CHILD | WS_VISIBLE | SS_RIGHT | SS_NOTIFY,
         0, 0, 0, 0, hWnd, (HMENU)IDC_REPO, g_hInst, nullptr);
 
