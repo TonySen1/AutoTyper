@@ -4,7 +4,8 @@
 
 单文件可执行程序，无运行时依赖，下载即用。
 
-<img width="764" height="591" alt="wb" src="https://github.com/user-attachments/assets/a57cffb2-cd16-45b8-989d-a0cdda9055de" />
+<img width="764" height="591" alt="wb" src="https://github.com/user-attachments/assets/767d4cc7-0481-4c9e-801b-ce59725544a2" />
+
 
 ## 特性
 
