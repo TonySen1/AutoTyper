@@ -4,9 +4,7 @@
 
 单文件可执行程序，无运行时依赖，下载即用。
 
-<img width="764" height="591" alt="bai黑" src="https://github.com/user-attachments/assets/e7d8b7e0-98f6-4686-91e8-f44522772b2e" />
-
-
+<img width="764" height="591" alt="wb" src="https://github.com/user-attachments/assets/a57cffb2-cd16-45b8-989d-a0cdda9055de" />
 
 ## 特性
 
