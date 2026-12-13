@@ -58,6 +58,8 @@ namespace Gdiplus {
 #define IDC_REPO          1016
 #define IDC_CHK_HUMANIZE  1017
 #define IDC_CHK_ENTER     1018
+#define IDC_BTN_TOPMOST   1019
+#define IDC_BTN_THEME     1020
 
 // 设置窗口内控件
 #define IDC_LBL_START     2001
@@ -95,6 +97,8 @@ static HWND g_hBtnClear = nullptr;
 static HWND g_hBtnStart = nullptr;
 static HWND g_hBtnStop = nullptr;
 static HWND g_hBtnSettings = nullptr;
+static HWND g_hBtnTopmost = nullptr;
+static HWND g_hBtnTheme = nullptr;
 static HWND g_hRepo = nullptr;
 static bool g_verHot = false;
 static const wchar_t* kRepoUrl = L"https://github.com/TonySen1/AutoTyper";
@@ -106,11 +110,13 @@ static HWND g_hCountdown = nullptr;
 static ULONG_PTR g_gdipToken = 0;
 
 static HFONT g_font           = nullptr;   // 正文 / 按钮
+static HFONT g_fontTitle      = nullptr;   // 顶部主标题
 static HFONT g_fontMedium     = nullptr;   // 卡片标题 / 主按钮
 static HFONT g_fontSmall      = nullptr;   // 次要提示 / 状态栏 / 胶囊
 static HFONT g_fontBadge      = nullptr;   // 快捷键键帽徽章
 static HFONT g_fontEdit       = nullptr;   // 主编辑区文字
 static HFONT g_fontNum        = nullptr;   // 数值输入框
+static HFONT g_fontUnit       = nullptr;   // 数值单位后缀 (ms / s)
 static HFONT g_countFont      = nullptr;
 static HFONT g_countFontSmall = nullptr;
 static HFONT g_countFontSub   = nullptr;
@@ -133,10 +139,13 @@ static int  g_lineCount      = 0;
 
 // 主窗口共享布局矩形（绘制与 Layout 共用，保证像素级对齐）
 struct MainLayoutRects {
+    RECT rcTopBar{};
     RECT rcHintCard{};
     RECT rcEditorCard{};
     RECT rcEditorHeader{};
     RECT rcCtrlCard{};
+    RECT rcSpeedPill{};
+    RECT rcCdPill{};
     RECT rcSpeedBox{};
     RECT rcCdBox{};
     RECT rcStatusDot{};
@@ -192,6 +201,8 @@ static int S(int v) { return MulDiv(v, g_dpi, 96); }
 static void ApplyDarkScrollbar(HWND h);
 static bool IsTypingActive();
 static void UpdateHeaderCharStats();
+static void ApplyLiveTheme(HWND hWnd);
+static void ApplyTopmost(HWND hWnd);
 
 // 前置声明（定义在后面，供上方函数调用）
 static std::wstring HotkeyToString(const Hotkey& hk);
@@ -330,10 +341,12 @@ struct Palette {
     COLORREF textDim;       // 弱化文本 / 占位符
     COLORREF editBg;        // 编辑框底色
     COLORREF editText;      // 编辑框文字
-    COLORREF accent;        // 主强调色（与图标呼应的现代蓝）
+    COLORREF accent;        // 主强调色（现代蓝）
+    COLORREF accentTop;     // 主按钮渐变顶色
     COLORREF accentHot;     // 主按钮悬停
     COLORREF accentDown;    // 主按钮按下
-    COLORREF accentSoft;    // 柔和强调底色（聚焦 / 提示条）
+    COLORREF accentSoft;    // 柔和强调底色（聚焦 / 激活胶囊）
+    COLORREF accentBorder;  // 激活胶囊柔和描边
     COLORREF accentText;    // 强调底上文字
     COLORREF danger;        // 活跃危险红（运行中停止按钮）
     COLORREF dangerHot;     // 危险红悬停
@@ -348,29 +361,31 @@ struct Palette {
 };
 
 static const Palette kDark = {
-    RGB( 24,  27,  34),   // bg
-    RGB( 33,  37,  46),   // surface
-    RGB( 40,  46,  58),   // surfaceSub
-    RGB( 46,  52,  65),   // surfaceHover
-    RGB( 54,  61,  76),   // surfaceDown
-    RGB( 48,  54,  66),   // divider
-    RGB( 58,  65,  80),   // border
-    RGB( 84,  94, 114),   // borderHover
-    RGB( 18,  20,  26),   // shadow
-    RGB(241, 245, 249),   // text
-    RGB(178, 189, 206),   // textSub
-    RGB(122, 134, 154),   // textDim
-    RGB( 33,  37,  46),   // editBg
-    RGB(241, 245, 249),   // editText
-    RGB( 59, 130, 246),   // accent
-    RGB( 96, 165, 250),   // accentHot
-    RGB( 37,  99, 235),   // accentDown
-    RGB( 30,  46,  74),   // accentSoft
-    RGB(255, 255, 255),   // accentText
+    RGB( 17,  19,  24),   // bg            深曜石画布
+    RGB( 24,  27,  34),   // surface       深灰蓝浮层卡片
+    RGB( 32,  36,  46),   // surfaceSub    次级微底色（胶囊/内嵌槽）
+    RGB( 40,  46,  58),   // surfaceHover  控件悬停底色
+    RGB( 49,  56,  71),   // surfaceDown   控件按下底色
+    RGB( 38,  43,  54),   // divider       极细分隔线
+    RGB( 46,  52,  66),   // border        克制描边
+    RGB( 72,  82, 104),   // borderHover   悬停描边
+    RGB(  8,  10,  14),   // shadow        深色环境投影
+    RGB(241, 245, 249),   // text          雪白主字
+    RGB(168, 179, 196),   // textSub       次级灰蓝
+    RGB(108, 120, 140),   // textDim       弱化/占位符
+    RGB( 24,  27,  34),   // editBg        编辑区底色
+    RGB(241, 245, 249),   // editText      编辑区主字
+    RGB( 59, 130, 246),   // accent        亮科技蓝
+    RGB( 82, 148, 252),   // accentTop     主按钮渐变顶色
+    RGB( 96, 165, 250),   // accentHot     主按钮悬停
+    RGB( 37,  99, 235),   // accentDown    主按钮按下
+    RGB( 26,  41,  68),   // accentSoft    柔和深蓝激活底
+    RGB( 52,  86, 148),   // accentBorder  激活胶囊描边
+    RGB(255, 255, 255),   // accentText    纯白文字
     RGB(239,  68,  68),   // danger
     RGB(220,  38,  38),   // dangerHot
-    RGB( 69,  28,  32),   // dangerSoft
-    RGB(153,  48,  52),   // dangerBorder
+    RGB( 64,  26,  30),   // dangerSoft
+    RGB(148,  46,  50),   // dangerBorder
     RGB( 52, 211, 153),   // okDot
     RGB(251, 191,  36),   // warnDot
     RGB( 15,  23,  42),   // countBg
@@ -380,24 +395,26 @@ static const Palette kDark = {
 };
 
 static const Palette kLight = {
-    RGB(243, 245, 249),   // bg            冷静浅灰蓝画布
+    RGB(246, 247, 250),   // bg            极净浅灰白画布
     RGB(255, 255, 255),   // surface       纯净白卡片
-    RGB(238, 242, 248),   // surfaceSub    柔和灰蓝底（胶囊/提示条）
-    RGB(241, 245, 249),   // surfaceHover  轻盈悬停态
-    RGB(226, 232, 240),   // surfaceDown   按下态
-    RGB(236, 240, 246),   // divider       极细分隔线
-    RGB(217, 224, 234),   // border        柔和卡片边框
-    RGB(174, 186, 204),   // borderHover   悬停边框
-    RGB(205, 213, 226),   // shadow        微弱底部深度线
+    RGB(241, 243, 248),   // surfaceSub    柔和浅灰蓝内嵌槽
+    RGB(235, 239, 246),   // surfaceHover  轻盈悬停态
+    RGB(224, 230, 240),   // surfaceDown   按下态
+    RGB(238, 241, 246),   // divider       极细分隔线
+    RGB(224, 229, 238),   // border        柔和卡片边框
+    RGB(186, 196, 212),   // borderHover   悬停边框
+    RGB( 15,  23,  42),   // shadow        微弱环境投影基色（低透明）
     RGB( 15,  23,  42),   // text          深石板蓝黑
     RGB( 71,  85, 105),   // textSub       次级文字
-    RGB(138, 151, 171),   // textDim       弱化/占位符文字
+    RGB(142, 155, 174),   // textDim       弱化/占位符文字
     RGB(255, 255, 255),   // editBg        纯白编辑区
     RGB( 15,  23,  42),   // editText      主文字
-    RGB( 37,  99, 235),   // accent        现代科技蓝（呼应图标）
+    RGB( 37,  99, 235),   // accent        现代科技蓝
+    RGB( 59, 130, 246),   // accentTop     主按钮渐变顶色
     RGB( 29,  78, 216),   // accentHot     悬停深蓝
     RGB( 30,  64, 175),   // accentDown    按下深蓝
-    RGB(239, 245, 255),   // accentSoft    柔和淡蓝聚焦底
+    RGB(238, 244, 255),   // accentSoft    柔和淡蓝激活底
+    RGB(191, 219, 254),   // accentBorder  激活胶囊淡蓝边
     RGB(255, 255, 255),   // accentText    纯白文字
     RGB(220,  38,  38),   // danger        活跃停止红
     RGB(185,  28,  28),   // dangerHot     停止悬停红
@@ -411,9 +428,10 @@ static const Palette kLight = {
     RGB(148, 163, 184),   // countSub      浅灰说明
 };
 
-// 当前使用现代浅色主题；保留 kDark 以便后续加回切换
-static const bool g_dark = false;
-static Palette    g_pal = kLight;
+// 支持运行期浅色 / 深色主题无缝切换，持久化在 ini [gui] dark_mode
+static bool    g_dark    = false;
+static bool    g_topmost = false;
+static Palette g_pal     = kLight;
 
 // 自绘资源
 static HBRUSH g_brBg         = nullptr;
@@ -489,16 +507,26 @@ static void GpStrokeRoundRect(Gdiplus::Graphics& g, const RECT& rc, float radius
     g.DrawPath(&pen, &path);
 }
 
-// 绘制现代 Fluent 卡片（带柔和底部深度线 + 清晰描边，支持聚焦蓝环）
+// 绘制现代 Fluent 卡片（双层柔和环境阴影 + 精致细描边 + 聚焦光环）
 static void GpDrawCard(Gdiplus::Graphics& g, const RECT& rc, float radius,
                        COLORREF fill, bool focused = false)
 {
-    // 底部极淡阴影层（向下偏移 1px）
     if (!focused) {
-        RECT sh = rc;
-        sh.top += 1;
-        sh.bottom += 1;
-        GpFillRoundRect(g, sh, radius, g_pal.shadow, 110);
+        RECT sh2 = rc;
+        sh2.top += S(2);
+        sh2.bottom += S(3);
+        sh2.left -= 1;
+        sh2.right += 1;
+        GpFillRoundRect(g, sh2, radius + 1.0f, g_pal.shadow, g_dark ? 44 : 11);
+
+        RECT sh1 = rc;
+        sh1.top += 1;
+        sh1.bottom += S(1);
+        GpFillRoundRect(g, sh1, radius, g_pal.shadow, g_dark ? 65 : 18);
+    } else {
+        RECT glow = rc;
+        InflateRect(&glow, S(2), S(2));
+        GpFillRoundRect(g, glow, radius + 2.0f, g_pal.accent, g_dark ? 36 : 24);
     }
 
     GpFillRoundRect(g, rc, radius, fill, 255);
@@ -760,6 +788,8 @@ static void LoadConfig()
     g_uiEnglish      = rdBool(L"gui", L"english_layout", true);
     g_uiRestoreAfter = rdBool(L"gui", L"notify_done", true);
     g_uiEnterAfter   = rdBool(L"gui", L"enter_after", false);
+    g_dark           = rdBool(L"gui", L"dark_mode", false);
+    g_topmost        = rdBool(L"gui", L"topmost", false);
 
     auto& hz = g_typeOpts.humanize;
     hz.enabled               = rdBool(L"typing", L"humanize", false);
@@ -808,6 +838,8 @@ static void SaveGuiConfig()
         swprintf_s(buf, L"%d", GetSpeedMs());
         WritePrivateProfileStringW(L"gui", L"interval", buf, path.c_str());
     }
+    WritePrivateProfileStringW(L"gui", L"dark_mode", g_dark ? L"1" : L"0", path.c_str());
+    WritePrivateProfileStringW(L"gui", L"topmost",   g_topmost ? L"1" : L"0", path.c_str());
 }
 
 // 用户显式改过高级选项时才落盘 [typing]，避免默认安装凭空多出配置段
@@ -979,12 +1011,12 @@ static void InvalidateEditHostBorder(HWND hEdit)
         if (hEdit == g_hEdit) {
             InvalidateRect(parent, &g_layout.rcEditorCard, FALSE);
         } else if (hEdit == g_hSpeed) {
-            RECT r = g_layout.rcSpeedBox;
-            InflateRect(&r, S(2), S(2));
+            RECT r = g_layout.rcSpeedPill;
+            InflateRect(&r, S(3), S(3));
             InvalidateRect(parent, &r, FALSE);
         } else if (hEdit == g_hCd) {
-            RECT r = g_layout.rcCdBox;
-            InflateRect(&r, S(2), S(2));
+            RECT r = g_layout.rcCdPill;
+            InflateRect(&r, S(3), S(3));
             InvalidateRect(parent, &r, FALSE);
         }
     } else if (parent == g_hSettings) {
@@ -1012,7 +1044,12 @@ static LRESULT CALLBACK EditBorderProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp
         GetClientRect(hWnd, &rc);
         bool capFocused = (hWnd == g_hBoxStart || hWnd == g_hBoxStop) &&
                           (GetPropW(hWnd, L"AutoTyperFocused") != nullptr);
-        HBRUSH br = capFocused ? g_brAccentSoft : g_brEdit;
+        HBRUSH br = g_brEdit;
+        if (capFocused) {
+            br = g_brAccentSoft;
+        } else if (hWnd == g_hSpeed || hWnd == g_hCd) {
+            br = (GetFocus() == hWnd) ? g_brSurface : g_brSurfaceSub;
+        }
         FillRect(dc, &rc, br ? br : (HBRUSH)(COLOR_WINDOW + 1));
         return 1;
     }
@@ -1031,7 +1068,8 @@ static LRESULT CALLBACK EditBorderProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp
     if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS) {
         LRESULT r = DefSubclassProc(hWnd, msg, wp, lp);
         InvalidateEditHostBorder(hWnd);
-        if (hWnd == g_hEdit) InvalidateRect(hWnd, nullptr, FALSE);
+        if (hWnd == g_hEdit || hWnd == g_hSpeed || hWnd == g_hCd)
+            InvalidateRect(hWnd, nullptr, TRUE);
         return r;
     }
 
@@ -1049,16 +1087,26 @@ static LRESULT CALLBACK EditBorderProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp
             if (dc) {
                 RECT rc;
                 GetClientRect(hWnd, &rc);
-                rc.left += S(3);
-                rc.top  += S(1);
+                rc.left += S(4);
+                rc.top  += S(2);
                 rc.right -= S(18);
                 SetBkMode(dc, TRANSPARENT);
                 SetTextColor(dc, g_pal.textDim);
                 HFONT f = g_fontEdit ? g_fontEdit : g_font;
                 HGDIOBJ old = f ? SelectObject(dc, f) : nullptr;
-                DrawTextW(dc,
-                    L"在此粘贴或输入需要自动键入的文本，也可点击右上角“载入文件”或直接拖入文本文件…",
-                    -1, &rc, DT_LEFT | DT_TOP | DT_WORDBREAK);
+                RECT rMain = rc;
+                int h1 = DrawTextW(dc,
+                    L"在此粘贴或输入需要自动键入的文本，或直接拖入文本文件…",
+                    -1, &rMain, DT_LEFT | DT_TOP | DT_WORDBREAK);
+
+                std::wstring hkStr = (g_hkStart.vk != 0) ? HotkeyToString(g_hkStart) : L"开始输入";
+                std::wstring subTip = L"按 " + hkStr +
+                    L" 开始 · 倒计时内切到目标窗口即可自动逐字键入 · 不走剪贴板，虚拟机 / 远程桌面可用";
+                RECT rSub = { rc.left, rc.top + h1 + S(8), rc.right, rc.bottom };
+                SelectObject(dc, g_fontSmall ? g_fontSmall : g_font);
+                SetTextColor(dc, g_pal.textDim);
+                DrawTextW(dc, subTip.c_str(), -1, &rSub, DT_LEFT | DT_TOP | DT_WORDBREAK);
+
                 if (old) SelectObject(dc, old);
                 ReleaseDC(hWnd, dc);
             }
@@ -1446,10 +1494,44 @@ static void DrawButtonIcon(Gdiplus::Graphics& g, int ctrlId,
         Gdiplus::GraphicsPath p;
         AddRoundRectPath(p, cx - r * 0.9f, cy - r * 0.62f, sz * 0.9f, sz * 0.62f, 2.0f);
         g.DrawPath(&pen, &p);
-        // 几颗小按键横点
         g.DrawLine(&pen, cx - r * 0.52f, cy - r * 0.18f, cx - r * 0.22f, cy - r * 0.18f);
         g.DrawLine(&pen, cx + r * 0.02f, cy - r * 0.18f, cx + r * 0.32f, cy - r * 0.18f);
         g.DrawLine(&pen, cx - r * 0.38f, cy + r * 0.22f, cx + r * 0.38f, cy + r * 0.22f);
+    } else if (ctrlId == IDC_BTN_TOPMOST) {
+        // 极简图钉图标（窗口置顶）
+        Gdiplus::Pen pen(col, 1.4f);
+        pen.SetStartCap(Gdiplus::LineCapRound);
+        pen.SetEndCap(Gdiplus::LineCapRound);
+        pen.SetLineJoin(Gdiplus::LineJoinRound);
+        g.DrawLine(&pen, cx - r * 0.45f, cy - r * 0.78f, cx + r * 0.45f, cy - r * 0.78f);
+        g.DrawLine(&pen, cx - r * 0.30f, cy - r * 0.78f, cx - r * 0.48f, cy + r * 0.10f);
+        g.DrawLine(&pen, cx + r * 0.30f, cy - r * 0.78f, cx + r * 0.48f, cy + r * 0.10f);
+        g.DrawLine(&pen, cx - r * 0.68f, cy + r * 0.10f, cx + r * 0.68f, cy + r * 0.10f);
+        g.DrawLine(&pen, cx, cy + r * 0.10f, cx, cy + r * 0.85f);
+    } else if (ctrlId == IDC_BTN_THEME) {
+        Gdiplus::Pen pen(col, 1.4f);
+        pen.SetStartCap(Gdiplus::LineCapRound);
+        pen.SetEndCap(Gdiplus::LineCapRound);
+        if (g_dark) {
+            // 太阳图标（点击切回浅色）
+            float cr = r * 0.42f;
+            g.DrawEllipse(&pen, cx - cr, cy - cr, cr * 2.0f, cr * 2.0f);
+            const float dirs[8][2] = {
+                {0,-1},{0,1},{-1,0},{1,0},
+                {-0.707f,-0.707f},{0.707f,-0.707f},{-0.707f,0.707f},{0.707f,0.707f}
+            };
+            for (auto& d : dirs) {
+                g.DrawLine(&pen, cx + d[0] * r * 0.68f, cy + d[1] * r * 0.68f,
+                                 cx + d[0] * r * 0.95f, cy + d[1] * r * 0.95f);
+            }
+        } else {
+            // 新月图标（点击切到深色）
+            Gdiplus::GraphicsPath mp;
+            mp.AddArc(cx - r * 0.78f, cy - r * 0.78f, r * 1.56f, r * 1.56f, 45.0f, 250.0f);
+            mp.AddArc(cx - r * 0.25f, cy - r * 0.85f, r * 1.25f, r * 1.25f, 275.0f, -195.0f);
+            mp.CloseFigure();
+            g.DrawPath(&pen, &mp);
+        }
     }
 }
 
@@ -1471,9 +1553,10 @@ static void DrawOwnedButton(LPDRAWITEMSTRUCT dis, BtnRole role)
     bool hot      = ptr_to_bool(GetPropW(dis->hwndItem, L"AutoTyperHot"));
     int  ctrlId   = GetDlgCtrlID(dis->hwndItem);
 
-    // 判断外围背景（主窗卡片上的按钮贴纯白 surface，设置窗底部按钮贴 bg）
+    // 判断外围背景（顶栏工具按钮与设置窗底部按钮贴 bg，主窗卡片内按钮贴 surface）
     HWND parent = GetParent(dis->hwndItem);
-    bool onBg = (parent == g_hSettings);
+    bool isTopBarBtn = (ctrlId == IDC_BTN_TOPMOST || ctrlId == IDC_BTN_THEME);
+    bool onBg = (parent == g_hSettings) || isTopBarBtn;
     FillRect(dc, &local, onBg ? g_brBg : g_brSurface);
 
     COLORREF bg = g_pal.surface;
@@ -1481,6 +1564,7 @@ static void DrawOwnedButton(LPDRAWITEMSTRUCT dis, BtnRole role)
     COLORREF bd = g_pal.border;
     bool drawBorder = true;
     bool activeDanger = (role == ROLE_DANGER) && IsTypingActive();
+    bool isTopmostOn  = (ctrlId == IDC_BTN_TOPMOST) && g_topmost;
 
     if (role == ROLE_PRIMARY) {
         bg = pressed ? g_pal.accentDown : (hot ? g_pal.accentHot : g_pal.accent);
@@ -1494,11 +1578,20 @@ static void DrawOwnedButton(LPDRAWITEMSTRUCT dis, BtnRole role)
             bd = bg;
             drawBorder = false;
         } else {
-            // 空闲态：克制次级样式，悬停时浮现柔和淡红提示，告别刺眼红绿灯
             bg = pressed ? g_pal.dangerSoft : (hot ? g_pal.dangerSoft : g_pal.surface);
             fg = (hot || pressed) ? g_pal.danger : g_pal.textSub;
             bd = (hot || pressed) ? g_pal.dangerBorder : g_pal.border;
         }
+    } else if (isTopmostOn) {
+        bg = g_pal.accentSoft;
+        fg = g_dark ? g_pal.accentHot : g_pal.accent;
+        bd = g_pal.accentBorder;
+        drawBorder = true;
+    } else if (isTopBarBtn) {
+        bg = pressed ? g_pal.surfaceDown : (hot ? g_pal.surface : g_pal.surfaceSub);
+        fg = (hot || pressed) ? g_pal.text : g_pal.textSub;
+        bd = (hot || pressed) ? g_pal.borderHover : g_pal.border;
+        drawBorder = true;
     } else if (role == ROLE_GHOST) {
         bg = pressed ? g_pal.surfaceDown : (hot ? g_pal.surfaceHover : g_pal.surface);
         fg = (ctrlId == IDC_BTN_CLEAR && hot) ? g_pal.danger : g_pal.textSub;
@@ -1517,16 +1610,32 @@ static void DrawOwnedButton(LPDRAWITEMSTRUCT dis, BtnRole role)
         drawBorder = true;
     }
 
-    float radius = (float)((role == ROLE_GHOST) ? S(6) : S(7));
+    float radius = (float)(isTopBarBtn ? S(8) : ((role == ROLE_GHOST) ? S(6) : S(8)));
     {
         Gdiplus::Graphics g(dc);
         g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
 
         RECT btnRc = { 0, 0, w, h };
-        GpFillRoundRect(g, btnRc, radius, bg, 255);
-        if (drawBorder) {
-            GpStrokeRoundRect(g, btnRc, radius, bd, 1.0f, 255);
+        if (role == ROLE_PRIMARY && !disabled) {
+            // 现代微渐变主按钮 + 顶部柔和光泽线
+            Gdiplus::GraphicsPath path;
+            AddRoundRectPath(path, 0.0f, 0.0f, (float)w, (float)h, radius);
+            COLORREF cTop = pressed ? g_pal.accentDown : (hot ? g_pal.accent : g_pal.accentTop);
+            COLORREF cBot = pressed ? g_pal.accentDown : (hot ? g_pal.accentHot : g_pal.accent);
+            Gdiplus::LinearGradientBrush lgb(
+                Gdiplus::PointF(0.0f, 0.0f), Gdiplus::PointF(0.0f, (float)h),
+                GpColor(cTop, 255), GpColor(cBot, 255));
+            g.FillPath(&lgb, &path);
+            if (!pressed) {
+                RECT hi = { 1, 1, w - 1, h - 1 };
+                GpStrokeRoundRect(g, hi, radius - 0.5f, RGB(255, 255, 255), 1.0f, 38);
+            }
+        } else {
+            GpFillRoundRect(g, btnRc, radius, bg, 255);
+            if (drawBorder) {
+                GpStrokeRoundRect(g, btnRc, radius, bd, 1.0f, 255);
+            }
         }
         if (focused && !disabled) {
             RECT fr = btnRc;
@@ -1551,7 +1660,8 @@ static void DrawOwnedButton(LPDRAWITEMSTRUCT dis, BtnRole role)
 
     bool hasIcon = (ctrlId == IDC_BTN_START || ctrlId == IDC_BTN_STOP ||
                     ctrlId == IDC_BTN_LOAD  || ctrlId == IDC_BTN_CLEAR ||
-                    ctrlId == IDC_BTN_SETTINGS);
+                    ctrlId == IDC_BTN_SETTINGS || ctrlId == IDC_BTN_TOPMOST ||
+                    ctrlId == IDC_BTN_THEME);
 
     HFONT font = (role == ROLE_PRIMARY && g_fontMedium) ? g_fontMedium :
                  (HFONT)SendMessageW(dis->hwndItem, WM_GETFONT, 0, 0);
@@ -1636,43 +1746,55 @@ static void DrawOwnedCheckbox(LPDRAWITEMSTRUCT dis)
     HDC dc = db.dc();
     RECT local = { 0, 0, w, h };
 
-    // 主窗与设置窗里的复选框均位于白色圆角卡片上
+    // 主窗与设置窗里的开关胶囊均位于卡片表面上
     FillRect(dc, &local, g_brSurface);
 
     bool checked  = IsChecked(dis->hwndItem);
     bool disabled = (dis->itemState & ODS_DISABLED) != 0;
     bool hot      = ptr_to_bool(GetPropW(dis->hwndItem, L"AutoTyperHot"));
 
-    int box = S(16);
-    int top = (h - box) / 2;
-    RECT boxRc = { S(1), top, S(1) + box, top + box };
+    RECT pillRc = { 0, 1, w, h - 1 };
+    float pillR = (float)(h - 2) * 0.5f;
+    int dotD = S(14);
+    int dotX = S(8);
+    int dotY = (h - dotD) / 2;
 
     {
         Gdiplus::Graphics g(dc);
         g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
 
-        float r = (float)S(4);
         if (checked) {
-            COLORREF fill = disabled ? g_pal.border : (hot ? g_pal.accentHot : g_pal.accent);
-            GpFillRoundRect(g, boxRc, r, fill, 255);
+            COLORREF fill = disabled ? g_pal.surfaceSub : g_pal.accentSoft;
+            COLORREF bd   = disabled ? g_pal.border : (hot ? g_pal.accent : g_pal.accentBorder);
+            GpFillRoundRect(g, pillRc, pillR, fill, 255);
+            GpStrokeRoundRect(g, pillRc, pillR, bd, 1.0f, 255);
 
-            // 丝滑抗锯齿对勾
-            Gdiplus::Pen checkPen(GpColor(g_pal.accentText, 255), (float)std::max(2, S(2)));
+            // 左侧圆形勾选徽章
+            COLORREF dotCol = disabled ? g_pal.border : (hot ? g_pal.accentHot : g_pal.accent);
+            Gdiplus::SolidBrush dotBr(GpColor(dotCol, 255));
+            g.FillEllipse(&dotBr, (float)dotX, (float)dotY, (float)dotD, (float)dotD);
+
+            Gdiplus::Pen checkPen(GpColor(g_pal.accentText, 255), 1.6f);
             checkPen.SetStartCap(Gdiplus::LineCapRound);
             checkPen.SetEndCap(Gdiplus::LineCapRound);
             checkPen.SetLineJoin(Gdiplus::LineJoinRound);
             Gdiplus::PointF pts[3] = {
-                Gdiplus::PointF(boxRc.left + box * 0.24f, boxRc.top + box * 0.52f),
-                Gdiplus::PointF(boxRc.left + box * 0.43f, boxRc.top + box * 0.72f),
-                Gdiplus::PointF(boxRc.left + box * 0.78f, boxRc.top + box * 0.30f)
+                Gdiplus::PointF(dotX + dotD * 0.25f, dotY + dotD * 0.52f),
+                Gdiplus::PointF(dotX + dotD * 0.44f, dotY + dotD * 0.72f),
+                Gdiplus::PointF(dotX + dotD * 0.76f, dotY + dotD * 0.30f)
             };
             g.DrawLines(&checkPen, pts, 3);
         } else {
-            COLORREF fill = hot ? g_pal.accentSoft : g_pal.surface;
-            COLORREF bd   = disabled ? g_pal.border : (hot ? g_pal.accent : g_pal.borderHover);
-            GpFillRoundRect(g, boxRc, r, fill, 255);
-            GpStrokeRoundRect(g, boxRc, r, bd, 1.3f, 255);
+            COLORREF fill = hot ? g_pal.surfaceHover : g_pal.surfaceSub;
+            COLORREF bd   = disabled ? g_pal.border : (hot ? g_pal.borderHover : g_pal.border);
+            GpFillRoundRect(g, pillRc, pillR, fill, 255);
+            GpStrokeRoundRect(g, pillRc, pillR, bd, 1.0f, 255);
+
+            // 未勾选态：克制空心圆环
+            Gdiplus::Pen ringPen(GpColor(hot ? g_pal.textSub : g_pal.borderHover, 255), 1.3f);
+            g.DrawEllipse(&ringPen, (float)dotX + 0.8f, (float)dotY + 0.8f,
+                          (float)dotD - 1.6f, (float)dotD - 1.6f);
         }
     }
 
@@ -1680,12 +1802,15 @@ static void DrawOwnedCheckbox(LPDRAWITEMSTRUCT dis)
     GetWindowTextW(dis->hwndItem, text, 256);
 
     SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, disabled ? g_pal.textDim : (hot ? g_pal.text : g_pal.textSub));
+    COLORREF txtCol = disabled ? g_pal.textDim :
+                      (checked ? (g_dark ? g_pal.text : g_pal.accent) :
+                                 (hot ? g_pal.text : g_pal.textSub));
+    SetTextColor(dc, txtCol);
 
     HFONT font = (HFONT)SendMessageW(dis->hwndItem, WM_GETFONT, 0, 0);
     HGDIOBJ oldFont = font ? SelectObject(dc, font) : nullptr;
 
-    RECT tr = { boxRc.right + S(7), 0, w, h };
+    RECT tr = { dotX + dotD + S(6), 0, w - S(8), h };
     DrawTextW(dc, text, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     if (oldFont) SelectObject(dc, oldFont);
@@ -1882,7 +2007,7 @@ static LRESULT CALLBACK SettingsProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
 
         HWND chkHumanize = CreateWindowExW(0, L"BUTTON", L"拟人化节奏（逐字输入、带自然停顿）",
             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | BS_AUTOCHECKBOX | WS_TABSTOP,
-            m + D(16), g_setLayout.rcAdvCard.top + D(11), cardW - D(32), D(26),
+            m + D(14), g_setLayout.rcAdvCard.top + D(10), D(286), D(28),
             hWnd, (HMENU)IDC_CHK_HUMANIZE, g_hInst, nullptr);
 
         int btnY = D(312);
@@ -1992,8 +2117,8 @@ static LRESULT CALLBACK SettingsProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
             g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
 
             // 卡片 1 & 2
-            GpDrawCard(g, g_setLayout.rcHotkeyCard, (float)S(10), g_pal.surface, false);
-            GpDrawCard(g, g_setLayout.rcAdvCard,    (float)S(10), g_pal.surface, false);
+            GpDrawCard(g, g_setLayout.rcHotkeyCard, (float)S(12), g_pal.surface, false);
+            GpDrawCard(g, g_setLayout.rcAdvCard,    (float)S(12), g_pal.surface, false);
 
             // 两个快捷键捕获框外框
             bool f1 = g_hBoxStart && GetPropW(g_hBoxStart, L"AutoTyperFocused") != nullptr;
@@ -2468,13 +2593,38 @@ static void UpdateHeaderCharStats()
         int lines = (int)SendMessageW(g_hEdit, EM_GETLINECOUNT, 0, 0);
         g_lineCount = lines > 0 ? lines : 1;
     }
-    if (g_hMain && g_layout.rcEditorHeader.right > g_layout.rcEditorHeader.left) {
-        InvalidateRect(g_hMain, &g_layout.rcEditorHeader, FALSE);
+    if (g_hMain && g_layout.rcTopBar.right > g_layout.rcTopBar.left) {
+        InvalidateRect(g_hMain, &g_layout.rcTopBar, FALSE);
+    }
+}
+
+static void ApplyTopmost(HWND hWnd)
+{
+    if (!hWnd) return;
+    SetWindowPos(hWnd, g_topmost ? HWND_TOPMOST : HWND_NOTOPMOST,
+                 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (g_hBtnTopmost) InvalidateRect(g_hBtnTopmost, nullptr, FALSE);
+}
+
+static void ApplyLiveTheme(HWND hWnd)
+{
+    ApplyThemePalette();
+    if (hWnd) {
+        ApplyWindowChrome(hWnd, g_dark);
+        ApplyDarkScrollbar(g_hEdit);
+        if (g_hBtnTheme) SetWindowTextW(g_hBtnTheme, g_dark ? L"浅色" : L"深色");
+        RedrawWindow(hWnd, nullptr, nullptr,
+                     RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    }
+    if (g_hSettings) {
+        ApplyWindowChrome(g_hSettings, g_dark);
+        RedrawWindow(g_hSettings, nullptr, nullptr,
+                     RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
     }
 }
 
 // ============================================================
-//  主窗口布局与创建（三段式全宽卡片 + 像素级边缘对齐）
+//  主窗口布局与创建（极简顶栏 + 大编辑区 + 胶囊控制坞）
 // ============================================================
 static void Layout(HWND hWnd)
 {
@@ -2484,20 +2634,31 @@ static void Layout(HWND hWnd)
     int cy = rc.bottom;
     if (cx <= 0 || cy <= 0) return;
 
-    int pad      = S(16);
+    int pad      = S(18);
     int cardW    = cx - 2 * pad;
-    int cardPadX = S(14);
+    int cardPadX = S(16);
 
-    // 1) 顶部步骤引导卡片
-    int hintH = S(52);
-    g_layout.rcHintCard = { pad, S(12), pad + cardW, S(12) + hintH };
-    MoveWindow(g_hHint,
-               g_layout.rcHintCard.left, g_layout.rcHintCard.top,
-               cardW, hintH, TRUE);
+    // 隐藏旧版大步骤横幅（引导文案已融入编辑区空态）
+    if (g_hHint) ShowWindow(g_hHint, SW_HIDE);
+    if (g_hSpeedLbl) ShowWindow(g_hSpeedLbl, SW_HIDE);
+    if (g_hCdLbl) ShowWindow(g_hCdLbl, SW_HIDE);
 
-    // 4) 底部状态栏（先自底向上锚定）
-    int statusH = S(24);
-    int statusY = cy - S(8) - statusH;
+    // 1) 极简顶部标题与快捷工具栏
+    int topH = S(32);
+    g_layout.rcTopBar = { pad, S(10), pad + cardW, S(10) + topH };
+
+    int topBtnH   = S(28);
+    int topBtnY   = g_layout.rcTopBar.top + (topH - topBtnH) / 2;
+    int themeW    = S(72);
+    int topmostW  = S(72);
+    int themeX    = g_layout.rcTopBar.right - themeW;
+    int topmostX  = themeX - S(8) - topmostW;
+    MoveWindow(g_hBtnTopmost, topmostX, topBtnY, topmostW, topBtnH, TRUE);
+    MoveWindow(g_hBtnTheme,   themeX,   topBtnY, themeW,   topBtnH, TRUE);
+
+    // 4) 底部极简状态栏（自底向上锚定）
+    int statusH = S(22);
+    int statusY = cy - S(10) - statusH;
     int verW    = S(56);
 
     g_layout.rcStatusDot = { pad + S(2), statusY + (statusH - S(7)) / 2,
@@ -2508,48 +2669,48 @@ static void Layout(HWND hWnd)
                std::max(S(80), verX - statusTextX - S(12)), statusH, TRUE);
     MoveWindow(g_hRepo, verX, statusY, verW, statusH, TRUE);
 
-    // 3) 底部控制与操作卡片
-    int ctrlH = S(112);
+    // 3) 底部现代控制坞卡片
+    int ctrlH = S(116);
     int ctrlTop = statusY - S(10) - ctrlH;
     g_layout.rcCtrlCard = { pad, ctrlTop, pad + cardW, ctrlTop + ctrlH };
-    g_layout.ctrlDividerY = ctrlTop + S(54);
+    g_layout.ctrlDividerY = ctrlTop + S(56);
 
-    // 2) 中央编辑区卡片（填满中间全部空间）
-    int editorTop = g_layout.rcHintCard.bottom + S(12);
+    // 2) 中央编辑区主卡片（更大更通透）
+    int editorTop = g_layout.rcTopBar.bottom + S(10);
     int editorBot = ctrlTop - S(12);
-    if (editorBot < editorTop + S(140)) editorBot = editorTop + S(140);
+    if (editorBot < editorTop + S(150)) editorBot = editorTop + S(150);
     g_layout.rcEditorCard = { pad, editorTop, pad + cardW, editorBot };
 
-    int hdrH = S(40);
+    int hdrH = S(38);
     g_layout.rcEditorHeader = { pad, editorTop, pad + cardW, editorTop + hdrH };
 
     // 编辑卡片右上角轻量化工具按钮：载入文件… / 清空
-    int toolH     = S(28);
+    int toolH     = S(26);
     int toolY     = editorTop + (hdrH - toolH) / 2;
-    int clearW    = S(68);
-    int loadW     = S(98);
-    int clearX    = g_layout.rcEditorCard.right - S(10) - clearW;
+    int clearW    = S(66);
+    int loadW     = S(94);
+    int clearX    = g_layout.rcEditorCard.right - S(12) - clearW;
     int loadX     = clearX - S(6) - loadW;
     MoveWindow(g_hBtnLoad,  loadX,  toolY, loadW,  toolH, TRUE);
     MoveWindow(g_hBtnClear, clearX, toolY, clearW, toolH, TRUE);
 
-    // 主编辑框（内嵌于编辑卡片内，四周留出舒适内边距，避免滚动条裁坏圆角）
-    int editX = g_layout.rcEditorCard.left + S(12);
+    // 主编辑框（内嵌于编辑卡片内，四周留足呼吸感）
+    int editX = g_layout.rcEditorCard.left + S(14);
     int editY = g_layout.rcEditorHeader.bottom + S(8);
-    int editW = cardW - S(18);
+    int editW = cardW - S(22);
     int editH = std::max(S(60), (int)(g_layout.rcEditorCard.bottom - S(10) - editY));
     MoveWindow(g_hEdit, editX, editY, editW, editH, TRUE);
 
-    // 控制卡片第 1 行：参数与复选框（按精确文本宽度排布，间距严格一致）
+    // 控制卡片第 1 行：一体化数值胶囊 + 现代开关胶囊
     int row1Y   = ctrlTop + S(13);
-    int row1H   = S(28);
+    int row1H   = S(30);
     int numH    = MeasureFontHeight(hWnd, g_fontNum ? g_fontNum : g_font) + S(2);
-    if (numH > row1H - S(6)) numH = row1H - S(6);
+    if (numH > row1H - S(8)) numH = row1H - S(8);
     int numOffY = (row1H - numH) / 2;
 
-    auto measureTextW = [&](const wchar_t* s) -> int {
+    auto measureTextW = [&](const wchar_t* s, HFONT f) -> int {
         HDC dc = GetDC(hWnd);
-        HGDIOBJ old = g_font ? SelectObject(dc, g_font) : nullptr;
+        HGDIOBJ old = f ? SelectObject(dc, f) : nullptr;
         SIZE sz{};
         GetTextExtentPoint32W(dc, s, (int)wcslen(s), &sz);
         if (old) SelectObject(dc, old);
@@ -2558,28 +2719,27 @@ static void Layout(HWND hWnd)
     };
 
     int x = pad + cardPadX;
-    int speedLblW = measureTextW(L"间隔(ms)") + S(2);
-    int speedBoxW = S(58);
-    MoveWindow(g_hSpeedLbl, x, row1Y, speedLblW, row1H, TRUE);
-    x += speedLblW + S(8);
-    g_layout.rcSpeedBox = { x, row1Y, x + speedBoxW, row1Y + row1H };
-    MoveWindow(g_hSpeed, x + S(6), row1Y + numOffY, speedBoxW - S(12), numH, TRUE);
+    int speedPillW = S(124);
+    g_layout.rcSpeedPill = { x, row1Y, x + speedPillW, row1Y + row1H };
+    g_layout.rcSpeedBox  = { x + S(42), row1Y + S(2), x + speedPillW - S(26), row1Y + row1H - S(2) };
+    MoveWindow(g_hSpeed, g_layout.rcSpeedBox.left + S(2), row1Y + numOffY,
+               (g_layout.rcSpeedBox.right - g_layout.rcSpeedBox.left) - S(4), numH, TRUE);
 
-    x += speedBoxW + S(18);
-    int cdLblW = measureTextW(L"倒计时(s)") + S(2);
-    int cdBoxW = S(54);
-    MoveWindow(g_hCdLbl, x, row1Y, cdLblW, row1H, TRUE);
-    x += cdLblW + S(8);
-    g_layout.rcCdBox = { x, row1Y, x + cdBoxW, row1Y + row1H };
-    MoveWindow(g_hCd, x + S(6), row1Y + numOffY, cdBoxW - S(12), numH, TRUE);
+    x += speedPillW + S(10);
+    int cdPillW = S(120);
+    g_layout.rcCdPill = { x, row1Y, x + cdPillW, row1Y + row1H };
+    g_layout.rcCdBox  = { x + S(54), row1Y + S(2), x + cdPillW - S(20), row1Y + row1H - S(2) };
+    MoveWindow(g_hCd, g_layout.rcCdBox.left + S(2), row1Y + numOffY,
+               (g_layout.rcCdBox.right - g_layout.rcCdBox.left) - S(4), numH, TRUE);
 
-    // 右侧三个复选框：按真实文字宽度精准分配，视觉间距完全均等
-    int chkPrefix = S(16) + S(7) + S(4);
-    int restoreW = chkPrefix + measureTextW(L"完成后恢复");
-    int englishW = chkPrefix + measureTextW(L"切换英文布局");
-    int enterW   = chkPrefix + measureTextW(L"完成后回车");
-    int chkGap   = S(16);
-    int chkH     = S(26);
+    // 右侧三个现代开关胶囊：按真实文字宽度精准分配
+    HFONT chkFont = g_fontSmall ? g_fontSmall : g_font;
+    int chkPad   = S(8) + S(14) + S(6) + S(12);
+    int restoreW = chkPad + measureTextW(L"完成后恢复", chkFont);
+    int englishW = chkPad + measureTextW(L"切换英文布局", chkFont);
+    int enterW   = chkPad + measureTextW(L"完成后回车", chkFont);
+    int chkGap   = S(8);
+    int chkH     = S(28);
     int chkY     = row1Y + (row1H - chkH) / 2;
 
     int xRestore = g_layout.rcCtrlCard.right - cardPadX - restoreW;
@@ -2590,13 +2750,13 @@ static void Layout(HWND hWnd)
     MoveWindow(g_hChkEnglish, xEnglish, chkY, englishW, chkH, TRUE);
     MoveWindow(g_hChkRestore, xRestore, chkY, restoreW, chkH, TRUE);
 
-    // 控制卡片第 2 行：主操作栏（左：快捷键设置，右：停止 + 开始输入，两端严格对齐）
-    int btnH = S(36);
+    // 控制卡片第 2 行：主操作栏（左：快捷键设置，右：停止 + 渐变主按钮）
+    int btnH = S(38);
     int row2Y = g_layout.ctrlDividerY + (g_layout.rcCtrlCard.bottom - g_layout.ctrlDividerY - btnH) / 2;
 
-    int setW   = S(116);
-    int startW = S(176);
-    int stopW  = S(136);
+    int setW   = S(118);
+    int startW = S(178);
+    int stopW  = S(134);
     int btnGap = S(10);
 
     MoveWindow(g_hBtnSettings, pad + cardPadX, row2Y, setW, btnH, TRUE);
@@ -2629,8 +2789,8 @@ static void PaintMainCanvas(HWND hWnd, HDC hdc)
         g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
 
-        // 2) 中央编辑区大卡片（聚焦时平滑亮起蓝色聚焦环）
-        GpDrawCard(g, g_layout.rcEditorCard, (float)S(10), g_pal.surface, editFocused);
+        // 2) 中央编辑区主卡片（12px 圆角 + 柔和环境投影 + 聚焦光环）
+        GpDrawCard(g, g_layout.rcEditorCard, (float)S(12), g_pal.surface, editFocused);
 
         // 编辑卡片顶栏分隔线
         {
@@ -2641,30 +2801,32 @@ static void PaintMainCanvas(HWND hWnd, HDC hdc)
                        (float)(g_layout.rcEditorCard.right - S(1)), ly);
         }
 
-        // 3) 底部控制卡片
-        GpDrawCard(g, g_layout.rcCtrlCard, (float)S(10), g_pal.surface, false);
+        // 3) 底部控制坞卡片
+        GpDrawCard(g, g_layout.rcCtrlCard, (float)S(12), g_pal.surface, false);
 
         // 控制卡片内行间细分隔线
         {
             Gdiplus::Pen divPen(GpColor(g_pal.divider, 255), 1.0f);
             float ly = (float)g_layout.ctrlDividerY;
             g.DrawLine(&divPen,
-                       (float)(g_layout.rcCtrlCard.left + S(14)), ly,
-                       (float)(g_layout.rcCtrlCard.right - S(14)), ly);
+                       (float)(g_layout.rcCtrlCard.left + S(16)), ly,
+                       (float)(g_layout.rcCtrlCard.right - S(16)), ly);
         }
 
-        // 间隔 / 倒计时圆角输入框外框（带聚焦环）
-        GpFillRoundRect(g, g_layout.rcSpeedBox, (float)S(6), g_pal.surface, 255);
-        GpStrokeRoundRect(g, g_layout.rcSpeedBox, (float)S(6),
+        // 间隔 / 倒计时一体化圆角数值胶囊（聚焦时亮起蓝色描边并提亮底色）
+        GpFillRoundRect(g, g_layout.rcSpeedPill, (float)S(8),
+                        speedFocused ? g_pal.surface : g_pal.surfaceSub, 255);
+        GpStrokeRoundRect(g, g_layout.rcSpeedPill, (float)S(8),
                           speedFocused ? g_pal.accent : g_pal.border,
                           speedFocused ? 1.5f : 1.0f, 255);
 
-        GpFillRoundRect(g, g_layout.rcCdBox, (float)S(6), g_pal.surface, 255);
-        GpStrokeRoundRect(g, g_layout.rcCdBox, (float)S(6),
+        GpFillRoundRect(g, g_layout.rcCdPill, (float)S(8),
+                        cdFocused ? g_pal.surface : g_pal.surfaceSub, 255);
+        GpStrokeRoundRect(g, g_layout.rcCdPill, (float)S(8),
                           cdFocused ? g_pal.accent : g_pal.border,
                           cdFocused ? 1.5f : 1.0f, 255);
 
-        // 4) 左下角状态指示圆点
+        // 4) 左下角状态指示圆点（带柔和外圈光晕）
         COLORREF dotCol = g_pal.okDot;
         switch (g_statusKind) {
         case ST_IDLE:      dotCol = g_pal.accent;  break;
@@ -2674,47 +2836,61 @@ static void PaintMainCanvas(HWND hWnd, HDC hdc)
         case ST_WARN:      dotCol = g_pal.warnDot; break;
         case ST_ERROR:     dotCol = g_pal.danger;  break;
         }
+        float dw = (float)(g_layout.rcStatusDot.right - g_layout.rcStatusDot.left);
+        float dh = (float)(g_layout.rcStatusDot.bottom - g_layout.rcStatusDot.top);
+        Gdiplus::SolidBrush haloBr(GpColor(dotCol, 45));
+        g.FillEllipse(&haloBr,
+                      (float)g_layout.rcStatusDot.left - 2.5f,
+                      (float)g_layout.rcStatusDot.top - 2.5f,
+                      dw + 5.0f, dh + 5.0f);
         Gdiplus::SolidBrush dotBr(GpColor(dotCol, 255));
         g.FillEllipse(&dotBr,
                       (float)g_layout.rcStatusDot.left,
-                      (float)g_layout.rcStatusDot.top,
-                      (float)(g_layout.rcStatusDot.right - g_layout.rcStatusDot.left),
-                      (float)(g_layout.rcStatusDot.bottom - g_layout.rcStatusDot.top));
+                      (float)g_layout.rcStatusDot.top, dw, dh);
     }
 
-    // 5) 编辑区卡片顶栏文字：标题 + 实时统计胶囊
     SetBkMode(dc, TRANSPARENT);
-    HGDIOBJ oldF = SelectObject(dc, g_fontMedium ? g_fontMedium : g_font);
-    SetTextColor(dc, g_pal.text);
+    HGDIOBJ oldF = SelectObject(dc, g_fontTitle ? g_fontTitle : g_fontMedium);
 
+    // 5) 顶部极简标题 + 实时统计胶囊（含预估耗时）
+    SetTextColor(dc, g_pal.text);
     const wchar_t* hdrTitle = L"待键入文本";
     SIZE tSz{};
     GetTextExtentPoint32W(dc, hdrTitle, (int)wcslen(hdrTitle), &tSz);
-    RECT rHdr = {
-        g_layout.rcEditorHeader.left + S(14),
-        g_layout.rcEditorHeader.top,
-        g_layout.rcEditorHeader.left + S(14) + tSz.cx + S(4),
-        g_layout.rcEditorHeader.bottom
+    RECT rTitle = {
+        g_layout.rcTopBar.left,
+        g_layout.rcTopBar.top,
+        g_layout.rcTopBar.left + tSz.cx + S(4),
+        g_layout.rcTopBar.bottom
     };
-    DrawTextW(dc, hdrTitle, -1, &rHdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    DrawTextW(dc, hdrTitle, -1, &rTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-    // 字符数 / 行数浅灰胶囊
-    wchar_t statBuf[64];
+    wchar_t statBuf[96];
     if (g_charCount == 0) {
         wcscpy_s(statBuf, L"0 字符");
-    } else if (g_lineCount > 1) {
-        swprintf_s(statBuf, L"%d 字符 · %d 行", g_charCount, g_lineCount);
     } else {
-        swprintf_s(statBuf, L"%d 字符", g_charCount);
+        int spd = g_hSpeed ? GetSpeedMs() : g_uiIntervalMs;
+        double sec = (g_charCount * (double)std::max(1, spd)) / 1000.0;
+        if (g_lineCount > 1) {
+            if (sec >= 0.5)
+                swprintf_s(statBuf, L"%d 字符 · %d 行 · 约 %.1fs", g_charCount, g_lineCount, sec);
+            else
+                swprintf_s(statBuf, L"%d 字符 · %d 行", g_charCount, g_lineCount);
+        } else {
+            if (sec >= 0.5)
+                swprintf_s(statBuf, L"%d 字符 · 约 %.1fs", g_charCount, sec);
+            else
+                swprintf_s(statBuf, L"%d 字符", g_charCount);
+        }
     }
 
     SelectObject(dc, g_fontSmall ? g_fontSmall : g_font);
     SIZE sSz{};
     GetTextExtentPoint32W(dc, statBuf, (int)wcslen(statBuf), &sSz);
-    int pillW = sSz.cx + S(14);
-    int pillH = S(20);
-    int pillX = rHdr.right + S(8);
-    int pillY = g_layout.rcEditorHeader.top + (g_layout.rcEditorHeader.bottom - g_layout.rcEditorHeader.top - pillH) / 2;
+    int pillW = sSz.cx + S(16);
+    int pillH = S(22);
+    int pillX = rTitle.right + S(10);
+    int pillY = g_layout.rcTopBar.top + (g_layout.rcTopBar.bottom - g_layout.rcTopBar.top - pillH) / 2;
     RECT rPill = { pillX, pillY, pillX + pillW, pillY + pillH };
 
     {
@@ -2722,9 +2898,43 @@ static void PaintMainCanvas(HWND hWnd, HDC hdc)
         g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         GpFillRoundRect(g, rPill, (float)(pillH / 2),
                         g_charCount > 0 ? g_pal.accentSoft : g_pal.surfaceSub, 255);
+        GpStrokeRoundRect(g, rPill, (float)(pillH / 2),
+                          g_charCount > 0 ? g_pal.accentBorder : g_pal.border, 1.0f, 200);
     }
-    SetTextColor(dc, g_charCount > 0 ? g_pal.accent : g_pal.textDim);
+    SetTextColor(dc, g_charCount > 0 ? (g_dark ? g_pal.accentHot : g_pal.accent) : g_pal.textDim);
     DrawTextW(dc, statBuf, -1, &rPill, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    // 6) 编辑卡片内左侧精致能力说明
+    SetTextColor(dc, g_pal.textDim);
+    RECT rEdHint = {
+        g_layout.rcEditorHeader.left + S(14),
+        g_layout.rcEditorHeader.top,
+        g_layout.rcEditorHeader.right - S(190),
+        g_layout.rcEditorHeader.bottom
+    };
+    DrawTextW(dc, L"支持中文、Emoji、换行与制表符 · 不走剪贴板 · 可直接拖入文件",
+              -1, &rEdHint, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    // 7) 数值胶囊内左右标签与单位（间隔 [8] ms / 倒计时 [3] s）
+    SelectObject(dc, g_fontSmall ? g_fontSmall : g_font);
+    SetTextColor(dc, g_pal.textSub);
+    RECT rSpLbl = { g_layout.rcSpeedPill.left + S(10), g_layout.rcSpeedPill.top,
+                    g_layout.rcSpeedBox.left, g_layout.rcSpeedPill.bottom };
+    DrawTextW(dc, L"间隔", -1, &rSpLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    RECT rCdLbl = { g_layout.rcCdPill.left + S(10), g_layout.rcCdPill.top,
+                    g_layout.rcCdBox.left, g_layout.rcCdPill.bottom };
+    DrawTextW(dc, L"倒计时", -1, &rCdLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    SelectObject(dc, g_fontUnit ? g_fontUnit : g_fontSmall);
+    SetTextColor(dc, g_pal.textDim);
+    RECT rSpUnit = { g_layout.rcSpeedBox.right, g_layout.rcSpeedPill.top,
+                     g_layout.rcSpeedPill.right - S(8), g_layout.rcSpeedPill.bottom };
+    DrawTextW(dc, L"ms", -1, &rSpUnit, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+
+    RECT rCdUnit = { g_layout.rcCdBox.right, g_layout.rcCdPill.top,
+                     g_layout.rcCdPill.right - S(8), g_layout.rcCdPill.bottom };
+    DrawTextW(dc, L"s", -1, &rCdUnit, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
     if (oldF) SelectObject(dc, oldF);
     db.flush();
@@ -2741,6 +2951,11 @@ static void CreateControls(HWND hWnd)
                          FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                          OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                          DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+
+    g_fontTitle = CreateFontW(-MulDiv(115, g_dpi, 720), 0, 0, 0, FW_SEMIBOLD,
+                              FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                              OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                              DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
 
     g_fontMedium = CreateFontW(-MulDiv(95, g_dpi, 720), 0, 0, 0, FW_SEMIBOLD,
                                FALSE, FALSE, FALSE, DEFAULT_CHARSET,
@@ -2766,6 +2981,11 @@ static void CreateControls(HWND hWnd)
                             FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                             OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                             DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+
+    g_fontUnit = CreateFontW(-MulDiv(80, g_dpi, 720), 0, 0, 0, FW_NORMAL,
+                             FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                             OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                             DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
 
     g_countFont = CreateFontW(-MulDiv(24, g_dpi, 72), 0, 0, 0, FW_BOLD,
                               FALSE, FALSE, FALSE, DEFAULT_CHARSET,
@@ -2844,8 +3064,14 @@ static void CreateControls(HWND hWnd)
     g_hBtnSettings = CreateWindowExW(0, L"BUTTON", L"快捷键设置",
         WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
         0, 0, 0, 0, hWnd, (HMENU)IDC_BTN_SETTINGS, g_hInst, nullptr);
+    g_hBtnTopmost = CreateWindowExW(0, L"BUTTON", L"置顶",
+        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
+        0, 0, 0, 0, hWnd, (HMENU)IDC_BTN_TOPMOST, g_hInst, nullptr);
+    g_hBtnTheme = CreateWindowExW(0, L"BUTTON", g_dark ? L"浅色" : L"深色",
+        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
+        0, 0, 0, 0, hWnd, (HMENU)IDC_BTN_THEME, g_hInst, nullptr);
 
-    g_hRepo = CreateWindowExW(0, L"STATIC", L"v1.1.2",
+    g_hRepo = CreateWindowExW(0, L"STATIC", L"v1.2.0",
         WS_CHILD | WS_VISIBLE | SS_RIGHT | SS_NOTIFY,
         0, 0, 0, 0, hWnd, (HMENU)IDC_REPO, g_hInst, nullptr);
 
@@ -2853,17 +3079,22 @@ static void CreateControls(HWND hWnd)
         WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS,
         0, 0, 0, 0, hWnd, (HMENU)IDC_STATUS, g_hInst, nullptr);
 
-    HWND normFontCtls[] = { g_hSpeedLbl, g_hCdLbl, g_hChkEnglish, g_hChkRestore,
-                            g_hChkEnter, g_hBtnStart, g_hBtnStop, g_hBtnSettings };
+    HWND normFontCtls[] = { g_hSpeedLbl, g_hCdLbl,
+                            g_hBtnStart, g_hBtnStop, g_hBtnSettings };
     for (HWND h : normFontCtls) ApplyFont(h);
 
-    SendMessageW(g_hEdit,     WM_SETFONT, (WPARAM)g_fontEdit,  TRUE);
-    SendMessageW(g_hSpeed,    WM_SETFONT, (WPARAM)g_fontNum,   TRUE);
-    SendMessageW(g_hCd,       WM_SETFONT, (WPARAM)g_fontNum,   TRUE);
-    SendMessageW(g_hBtnLoad,  WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
-    SendMessageW(g_hBtnClear, WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
-    SendMessageW(g_hStatus,   WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
-    SendMessageW(g_hRepo,     WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
+    SendMessageW(g_hEdit,       WM_SETFONT, (WPARAM)g_fontEdit,  TRUE);
+    SendMessageW(g_hSpeed,      WM_SETFONT, (WPARAM)g_fontNum,   TRUE);
+    SendMessageW(g_hCd,         WM_SETFONT, (WPARAM)g_fontNum,   TRUE);
+    SendMessageW(g_hChkEnglish, WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
+    SendMessageW(g_hChkRestore, WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
+    SendMessageW(g_hChkEnter,   WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
+    SendMessageW(g_hBtnLoad,    WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
+    SendMessageW(g_hBtnClear,   WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
+    SendMessageW(g_hBtnTopmost, WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
+    SendMessageW(g_hBtnTheme,   WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
+    SendMessageW(g_hStatus,     WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
+    SendMessageW(g_hRepo,       WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
 
     SubclassHintBar(g_hHint);
     SubclassVersionLabel(g_hRepo);
@@ -2877,6 +3108,8 @@ static void CreateControls(HWND hWnd)
     SubclassButton(g_hChkEnter,    ROLE_CHECKBOX);
     SubclassButton(g_hBtnLoad,     ROLE_GHOST);
     SubclassButton(g_hBtnClear,    ROLE_GHOST);
+    SubclassButton(g_hBtnTopmost,  ROLE_NORMAL);
+    SubclassButton(g_hBtnTheme,    ROLE_NORMAL);
     SubclassButton(g_hBtnStart,    ROLE_PRIMARY);
     SubclassButton(g_hBtnStop,     ROLE_DANGER);
     SubclassButton(g_hBtnSettings, ROLE_NORMAL);
@@ -2913,6 +3146,7 @@ static LRESULT CALLBACK MainProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
         Layout(hWnd);
         ApplyWindowChrome(hWnd, g_dark);
         ApplyWindowIcons(hWnd, g_dark);
+        if (g_topmost) ApplyTopmost(hWnd);
         DragAcceptFiles(hWnd, TRUE);
 
         RegisterHotkeys(hWnd);
@@ -2941,12 +3175,12 @@ static LRESULT CALLBACK MainProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_LBUTTONDOWN: {
         POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
-        if (PtInRect(&g_layout.rcSpeedBox, pt)) {
+        if (PtInRect(&g_layout.rcSpeedPill, pt)) {
             SetFocus(g_hSpeed);
             SendMessageW(g_hSpeed, EM_SETSEL, 0, -1);
             return 0;
         }
-        if (PtInRect(&g_layout.rcCdBox, pt)) {
+        if (PtInRect(&g_layout.rcCdPill, pt)) {
             SetFocus(g_hCd);
             SendMessageW(g_hCd, EM_SETSEL, 0, -1);
             return 0;
@@ -2992,6 +3226,13 @@ static LRESULT CALLBACK MainProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_CTLCOLOREDIT:
     case WM_CTLCOLORLISTBOX: {
         HDC dc = (HDC)wp;
+        HWND ctl = (HWND)lp;
+        if (ctl == g_hSpeed || ctl == g_hCd) {
+            bool foc = (GetFocus() == ctl);
+            SetBkColor(dc, foc ? g_pal.surface : g_pal.surfaceSub);
+            SetTextColor(dc, g_pal.text);
+            return (LRESULT)(foc ? g_brSurface : g_brSurfaceSub);
+        }
         SetBkColor(dc, g_pal.editBg);
         SetTextColor(dc, g_pal.editText);
         return (LRESULT)(g_brEdit ? g_brEdit : (HBRUSH)(COLOR_WINDOW + 1));
@@ -3029,6 +3270,19 @@ static LRESULT CALLBACK MainProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
         if (id == IDC_BTN_START && code == BN_CLICKED) { BeginTyping(); return 0; }
         if (id == IDC_BTN_STOP && code == BN_CLICKED) { RequestStop(); return 0; }
         if (id == IDC_BTN_SETTINGS && code == BN_CLICKED) { ShowSettings(hWnd); return 0; }
+        if (id == IDC_BTN_TOPMOST && code == BN_CLICKED) {
+            g_topmost = !g_topmost;
+            ApplyTopmost(hWnd);
+            SaveGuiConfig();
+            SetStatus(g_topmost ? L"窗口已置顶。" : L"已取消窗口置顶。", ST_IDLE);
+            return 0;
+        }
+        if (id == IDC_BTN_THEME && code == BN_CLICKED) {
+            g_dark = !g_dark;
+            ApplyLiveTheme(hWnd);
+            SaveGuiConfig();
+            return 0;
+        }
 
         if (id == IDC_REPO && code == STN_CLICKED) {
             ShellExecuteW(hWnd, L"open", kRepoUrl, nullptr, nullptr, SW_SHOWNORMAL);
@@ -3057,6 +3311,11 @@ static LRESULT CALLBACK MainProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
             swprintf_s(b, L"%d", id == IDC_SPEED ? GetSpeedMs() : GetCountdownSec());
             if (ReadEdit(ctl) != b) SetWindowTextW(ctl, b);
             SaveGuiConfig();
+            if (id == IDC_SPEED) UpdateHeaderCharStats();
+            return 0;
+        }
+        if (id == IDC_SPEED && code == EN_CHANGE) {
+            UpdateHeaderCharStats();
             return 0;
         }
 
@@ -3262,11 +3521,13 @@ static int RunGui(int nCmdShow)
     }
 
     if (g_font)           DeleteObject(g_font);
+    if (g_fontTitle)      DeleteObject(g_fontTitle);
     if (g_fontMedium)     DeleteObject(g_fontMedium);
     if (g_fontSmall)      DeleteObject(g_fontSmall);
     if (g_fontBadge)      DeleteObject(g_fontBadge);
     if (g_fontEdit)       DeleteObject(g_fontEdit);
     if (g_fontNum)        DeleteObject(g_fontNum);
+    if (g_fontUnit)       DeleteObject(g_fontUnit);
     if (g_countFont)      DeleteObject(g_countFont);
     if (g_countFontSmall) DeleteObject(g_countFontSmall);
     if (g_countFontSub)   DeleteObject(g_countFontSub);
