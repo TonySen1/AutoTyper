@@ -1,7 +1,9 @@
 """GUI 端到端验收：驱动真实 AutoTyper.exe 界面完成后台注入。"""
 import ctypes
 import os
+import shutil
 import subprocess
+import tempfile
 import sys
 import time
 from ctypes import wintypes
@@ -87,7 +89,7 @@ WM_SETTEXT = 0x000C
 WM_COMMAND = 0x0111
 BN_CLICKED = 0
 
-ROOT = r"C:\Users\notfa\autotyper"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DIST = os.path.join(ROOT, "dist", "AutoTyper.exe")
 HOST = os.path.join(ROOT, "obj", "testhost.exe")
 OUT = os.path.join(ROOT, "obj", "gui.out.txt")
@@ -123,20 +125,27 @@ def wait_window(cls, title=None, timeout=10.0):
     end = time.time() + timeout
     while time.time() < end:
         h = u.FindWindowW(cls, title)
-        if h:
+        if h and (cls != "AutoTyperMainWnd" or u.IsWindowVisible(h)):
             return h
         time.sleep(0.05)
     return 0
 
 
 def main():
+    # 使用当前构建的副本，避免个人 ini 中的倒计时和自动回车改变验收条件。
+    with tempfile.TemporaryDirectory(dir=os.path.join(ROOT, "obj")) as tmp:
+        exe = shutil.copy2(DIST, tmp)
+        return run_gui(exe)
+
+
+def run_gui(exe):
     if os.path.exists(OUT):
         os.remove(OUT)
 
     host = subprocess.Popen([HOST, OUT])
     time.sleep(1.5)
 
-    gui = subprocess.Popen([DIST])
+    gui = subprocess.Popen([exe])
     main_hwnd = wait_window("AutoTyperMainWnd")
     print("main hwnd:", main_hwnd)
     if not main_hwnd:
@@ -147,7 +156,7 @@ def main():
     # 找到编辑框并写入测试文本
     edit = u.FindWindowExW(main_hwnd, 0, "Edit", None)
     print("edit hwnd:", edit)
-    check("编辑框存在", edit != 0)
+    check("编辑框存在", bool(edit))
 
     payload = "GUI-FLOW-OK" + chr(13)+chr(10) + "second line" + chr(13)+chr(10) + "third 123 ABC" + chr(13)+chr(10) + "GUI END"
     set_text(edit, payload)
@@ -166,7 +175,7 @@ def main():
     time.sleep(0.6)
 
     count = wait_window("AutoTyperCountWnd", timeout=3)
-    check("倒计时浮窗出现", count != 0)
+    check("倒计时浮窗出现", bool(count))
     if count:
         check("倒计时浮窗可见", bool(u.IsWindowVisible(count)))
         check("主窗口已最小化", bool(u.IsIconic(main_hwnd)))

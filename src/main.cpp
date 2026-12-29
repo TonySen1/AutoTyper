@@ -40,6 +40,9 @@ namespace Gdiplus {
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "gdiplus.lib")
 
+// ---------------- 资源 ID ----------------
+#define IDR_FONT_ROUNDED 101
+
 // ---------------- 控件 ID ----------------
 #define IDC_HINT          1001
 #define IDC_EDIT          1002
@@ -109,6 +112,10 @@ static HWND g_hCountdown = nullptr;
 
 static ULONG_PTR g_gdipToken = 0;
 
+static HANDLE g_hEmbeddedFont   = nullptr;
+static bool   g_hasEmbeddedFont = false;
+static const wchar_t* kAppFontFace = L"Resource Han Rounded CN Medium";
+
 static HFONT g_font           = nullptr;   // 正文 / 按钮
 static HFONT g_fontTitle      = nullptr;   // 顶部主标题
 static HFONT g_fontMedium     = nullptr;   // 卡片标题 / 主按钮
@@ -132,6 +139,7 @@ enum UiStatusKind {
 static UiStatusKind g_statusKind = ST_IDLE;
 
 static int  g_dpi = 96;
+static int  g_settingsDpi = 96;
 static int  g_countdownLeft  = 0;
 static int  g_countdownTotal = 0;
 static int  g_charCount      = 0;
@@ -143,6 +151,7 @@ struct MainLayoutRects {
     RECT rcHintCard{};
     RECT rcEditorCard{};
     RECT rcEditorHeader{};
+    RECT rcEditScroll{};
     RECT rcCtrlCard{};
     RECT rcSpeedPill{};
     RECT rcCdPill{};
@@ -152,6 +161,13 @@ struct MainLayoutRects {
     int  ctrlDividerY = 0;
 };
 static MainLayoutRects g_layout{};
+
+// 自定义编辑器滚动条状态
+static bool g_sbHover       = false;
+static bool g_sbDragging    = false;
+static int  g_sbDragOffsetY = 0;
+static int  g_sbLastFirst   = -1;
+static int  g_sbLastTotal   = -1;
 
 // 设置窗口共享布局矩形
 struct SettingsLayoutRects {
@@ -198,11 +214,12 @@ static int    g_captureTarget = 0;   // 0=无 1=开始 2=停止
 static int S(int v) { return MulDiv(v, g_dpi, 96); }
 
 // 前置声明：绘制辅助
-static void ApplyDarkScrollbar(HWND h);
 static bool IsTypingActive();
 static void UpdateHeaderCharStats();
 static void ApplyLiveTheme(HWND hWnd);
 static void ApplyTopmost(HWND hWnd);
+static void SyncEditScrollbar(bool force = false);
+static void ScrollEditByLines(int deltaLines);
 
 // 前置声明（定义在后面，供上方函数调用）
 static std::wstring HotkeyToString(const Hotkey& hk);
@@ -302,6 +319,60 @@ static void ToggleChecked(HWND h)
 {
     if (!h) return;
     SetChecked(h, !IsChecked(h));
+}
+
+static void LoadEmbeddedFont()
+{
+    if (g_hEmbeddedFont) return;
+    HRSRC hRes = FindResourceW(g_hInst, MAKEINTRESOURCEW(IDR_FONT_ROUNDED), RT_RCDATA);
+    if (!hRes) return;
+    HGLOBAL hMem = LoadResource(g_hInst, hRes);
+    if (!hMem) return;
+    DWORD sz = SizeofResource(g_hInst, hRes);
+    void* ptr = LockResource(hMem);
+    if (!ptr || sz == 0) return;
+    DWORD count = 0;
+    g_hEmbeddedFont = AddFontMemResourceEx(ptr, sz, nullptr, &count);
+    g_hasEmbeddedFont = (g_hEmbeddedFont != nullptr && count > 0);
+}
+
+static void UnloadEmbeddedFont()
+{
+    if (g_hEmbeddedFont) {
+        RemoveFontMemResourceEx(g_hEmbeddedFont);
+        g_hEmbeddedFont = nullptr;
+    }
+    g_hasEmbeddedFont = false;
+}
+
+static int WindowDpi(HWND hwnd)
+{
+    using GetDpiFn = UINT (WINAPI*)(HWND);
+    static auto getDpi = reinterpret_cast<GetDpiFn>(
+        GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow"));
+    UINT dpi = getDpi ? getDpi(hwnd) : 0;
+    return dpi ? (int)dpi : g_dpi;
+}
+
+static void ApplyDpiRect(HWND hwnd, LPARAM lp)
+{
+    const RECT& r = *reinterpret_cast<const RECT*>(lp);
+    SetWindowPos(hwnd, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+static HFONT CreateAppFont(int ptTenths, int dpi, int weight, bool fallbackSegoe = false)
+{
+    const wchar_t* face = g_hasEmbeddedFont
+        ? kAppFontFace
+        : (fallbackSegoe ? L"Segoe UI" : L"Microsoft YaHei UI");
+    // 单一 Medium 字面，避免 GDI 合成粗体。小字号下 ANTIALIASED_QUALITY
+    // 可能退回单色光栅化。原生控件和已铺底的兼容位图统一使用 ClearType。
+    if (g_hasEmbeddedFont) weight = FW_MEDIUM;
+    return CreateFontW(-MulDiv(ptTenths, dpi, 720), 0, 0, 0, weight,
+                       FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                       OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                       DEFAULT_PITCH | FF_DONTCARE, face);
 }
 
 static void ApplyFont(HWND h)
@@ -1073,15 +1144,40 @@ static LRESULT CALLBACK EditBorderProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp
         return r;
     }
 
+    if (msg == WM_MOUSEWHEEL && hWnd == g_hEdit) {
+        static int s_wheelAccum = 0;
+        s_wheelAccum += GET_WHEEL_DELTA_WPARAM(wp);
+        UINT scrollLines = 3;
+        SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &scrollLines, 0);
+        if (scrollLines == 0) scrollLines = 3;
+        int notches = s_wheelAccum / WHEEL_DELTA;
+        if (notches != 0) {
+            s_wheelAccum -= notches * WHEEL_DELTA;
+            int step = (scrollLines == WHEEL_PAGESCROLL) ? 10 : (int)scrollLines;
+            ScrollEditByLines(-notches * step);
+        }
+        return 0;
+    }
+
     if (hWnd == g_hEdit && (msg == WM_SETTEXT || msg == WM_PASTE || msg == WM_CLEAR || msg == WM_CUT)) {
         LRESULT r = DefSubclassProc(hWnd, msg, wp, lp);
         InvalidateRect(hWnd, nullptr, TRUE);
         UpdateHeaderCharStats();
+        SyncEditScrollbar(true);
+        return r;
+    }
+
+    if (hWnd == g_hEdit && (msg == WM_VSCROLL || msg == WM_KEYDOWN || msg == WM_KEYUP ||
+                            msg == WM_CHAR || msg == WM_LBUTTONUP ||
+                            (msg == WM_MOUSEMOVE && (wp & MK_LBUTTON)))) {
+        LRESULT r = DefSubclassProc(hWnd, msg, wp, lp);
+        SyncEditScrollbar(false);
         return r;
     }
 
     if (msg == WM_PAINT && hWnd == g_hEdit) {
         LRESULT r = DefSubclassProc(hWnd, msg, wp, lp);
+        SyncEditScrollbar(false);
         if (GetWindowTextLengthW(hWnd) == 0) {
             HDC dc = GetDC(hWnd);
             if (dc) {
@@ -1089,7 +1185,7 @@ static LRESULT CALLBACK EditBorderProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp
                 GetClientRect(hWnd, &rc);
                 rc.left += S(4);
                 rc.top  += S(2);
-                rc.right -= S(18);
+                rc.right -= S(8);
                 SetBkMode(dc, TRANSPARENT);
                 SetTextColor(dc, g_pal.textDim);
                 HFONT f = g_fontEdit ? g_fontEdit : g_font;
@@ -1121,7 +1217,6 @@ static void SubclassEdit(HWND h)
 {
     if (!h) return;
     SetWindowSubclass(h, EditBorderProc, 200, 0);
-    ApplyDarkScrollbar(h);
 }
 
 // ============================================================
@@ -1398,22 +1493,157 @@ static LRESULT CALLBACK CaptureBoxProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp
 }
 
 // ============================================================
-//  滚动条主题化
+//  自定义主题适配编辑器滚动条（深浅主题统一、无多余白条）
 // ============================================================
-static void ApplyDarkScrollbar(HWND h)
+struct EditScrollInfo {
+    bool visible    = false;
+    int  totalLines = 1;
+    int  visLines   = 1;
+    int  firstLine  = 0;
+    int  maxFirst   = 0;
+    RECT rcTrack{};
+    RECT rcThumb{};
+};
+
+static int GetEditLineHeight()
 {
-    if (!h) return;
+    if (!g_hEdit) return S(18);
+    int h = MeasureFontHeight(g_hEdit, g_fontEdit ? g_fontEdit : g_font);
+    return h > 0 ? h : S(18);
+}
 
-    static HMODULE uxtheme = LoadLibraryW(L"uxtheme.dll");
-    if (!uxtheme) return;
+static EditScrollInfo CalcEditScrollInfo()
+{
+    EditScrollInfo info{};
+    info.rcTrack = g_layout.rcEditScroll;
+    if (!g_hEdit) return info;
 
-    typedef HRESULT (WINAPI *PFN_SetWindowTheme)(HWND, LPCWSTR, LPCWSTR);
-    static PFN_SetWindowTheme fn =
-        (PFN_SetWindowTheme)GetProcAddress(uxtheme, "SetWindowTheme");
-    if (!fn) return;
+    int trackH = info.rcTrack.bottom - info.rcTrack.top;
+    if (trackH <= 0) return info;
 
-    if (g_dark) fn(h, L"DarkMode_Explorer", nullptr);
-    else        fn(h, L"Explorer", nullptr);
+    int total = (int)SendMessageW(g_hEdit, EM_GETLINECOUNT, 0, 0);
+    if (total < 1) total = 1;
+    int first = (int)SendMessageW(g_hEdit, EM_GETFIRSTVISIBLELINE, 0, 0);
+    if (first < 0) first = 0;
+
+    RECT erc{};
+    SendMessageW(g_hEdit, EM_GETRECT, 0, (LPARAM)&erc);
+    int viewH = erc.bottom - erc.top;
+    if (viewH <= 0) {
+        GetClientRect(g_hEdit, &erc);
+        viewH = erc.bottom - erc.top;
+    }
+    int lineH = GetEditLineHeight();
+    int vis = std::max(1, viewH / lineH);
+
+    int maxFirst = std::max(0, total - vis);
+    if (first > maxFirst) maxFirst = first;
+
+    info.totalLines = total;
+    info.visLines   = vis;
+    info.firstLine  = first;
+    info.maxFirst   = maxFirst;
+    info.visible    = (total > vis || first > 0);
+    if (!info.visible) return info;
+
+    int minThumbH = std::min(trackH, S(28));
+    int thumbH = (int)((double)trackH * vis / (double)total + 0.5);
+    if (thumbH < minThumbH) thumbH = minThumbH;
+    if (thumbH > trackH) thumbH = trackH;
+
+    int avail = trackH - thumbH;
+    int thumbTop = info.rcTrack.top;
+    if (maxFirst > 0 && avail > 0) {
+        thumbTop += (int)((double)avail * first / (double)maxFirst + 0.5);
+    }
+
+    bool active = g_sbHover || g_sbDragging;
+    int thumbW = active ? S(7) : S(5);
+    int trackW = info.rcTrack.right - info.rcTrack.left;
+    int thumbL = info.rcTrack.left + (trackW - thumbW) / 2;
+    info.rcThumb = { thumbL, thumbTop, thumbL + thumbW, thumbTop + thumbH };
+    return info;
+}
+
+static void InvalidateEditScrollbar()
+{
+    if (g_hMain && g_layout.rcEditScroll.right > g_layout.rcEditScroll.left) {
+        InvalidateRect(g_hMain, &g_layout.rcEditScroll, FALSE);
+    }
+}
+
+static void SyncEditScrollbar(bool force)
+{
+    if (!g_hEdit) return;
+    int total = (int)SendMessageW(g_hEdit, EM_GETLINECOUNT, 0, 0);
+    int first = (int)SendMessageW(g_hEdit, EM_GETFIRSTVISIBLELINE, 0, 0);
+    if (force || total != g_sbLastTotal || first != g_sbLastFirst) {
+        g_sbLastTotal = total;
+        g_sbLastFirst = first;
+        InvalidateEditScrollbar();
+    }
+}
+
+static void ScrollEditByLines(int deltaLines)
+{
+    if (!g_hEdit || deltaLines == 0) return;
+    SendMessageW(g_hEdit, EM_LINESCROLL, 0, deltaLines);
+    SyncEditScrollbar(true);
+}
+
+static void ScrollEditToThumbTop(int desiredThumbTop)
+{
+    if (!g_hEdit) return;
+    EditScrollInfo info = CalcEditScrollInfo();
+    if (!info.visible || info.maxFirst <= 0) return;
+
+    int trackH = info.rcTrack.bottom - info.rcTrack.top;
+    int thumbH = info.rcThumb.bottom - info.rcThumb.top;
+    int avail  = trackH - thumbH;
+    if (avail <= 0) return;
+
+    int rel = desiredThumbTop - info.rcTrack.top;
+    if (rel < 0) rel = 0;
+    if (rel > avail) rel = avail;
+
+    int targetFirst = (int)((double)rel * info.maxFirst / (double)avail + 0.5);
+    int delta = targetFirst - info.firstLine;
+    if (delta != 0) {
+        SendMessageW(g_hEdit, EM_LINESCROLL, 0, delta);
+    }
+    SyncEditScrollbar(true);
+}
+
+static void PaintEditScrollbar(Gdiplus::Graphics& g)
+{
+    EditScrollInfo info = CalcEditScrollInfo();
+    g_sbLastFirst = info.firstLine;
+    g_sbLastTotal = info.totalLines;
+    if (!info.visible) return;
+
+    bool active = g_sbHover || g_sbDragging;
+
+    // 悬停/拖拽时绘制极淡轨道，静止时无多余背景框
+    if (active) {
+        int trW = S(9);
+        int trL = info.rcTrack.left + ((info.rcTrack.right - info.rcTrack.left) - trW) / 2;
+        RECT rcRail = { trL, info.rcTrack.top, trL + trW, info.rcTrack.bottom };
+        COLORREF railCol = g_dark ? RGB(255, 255, 255) : RGB(15, 23, 42);
+        GpFillRoundRect(g, rcRail, (float)trW * 0.5f, railCol, g_dark ? 14 : 12);
+    }
+
+    COLORREF thumbCol;
+    BYTE thumbAlpha;
+    if (g_dark) {
+        thumbCol   = g_sbDragging ? RGB(172, 186, 208) : RGB(148, 163, 184);
+        thumbAlpha = g_sbDragging ? 205 : (g_sbHover ? 150 : 92);
+    } else {
+        thumbCol   = g_sbDragging ? RGB(51, 65, 85) : (g_sbHover ? RGB(71, 85, 105) : RGB(100, 116, 139));
+        thumbAlpha = g_sbDragging ? 190 : (g_sbHover ? 140 : 88);
+    }
+
+    float radius = (float)(info.rcThumb.right - info.rcThumb.left) * 0.5f;
+    GpFillRoundRect(g, info.rcThumb, radius, thumbCol, thumbAlpha);
 }
 
 // ============================================================
@@ -1537,6 +1767,7 @@ static void DrawButtonIcon(Gdiplus::Graphics& g, int ctrlId,
 
 static void DrawOwnedButton(LPDRAWITEMSTRUCT dis, BtnRole role)
 {
+    auto scale = [dpi = GetParent(dis->hwndItem) == g_hSettings ? g_settingsDpi : g_dpi](int v) { return MulDiv(v, dpi, 96); };
     HDC targetDc = dis->hDC;
     RECT rc = dis->rcItem;
     int w = rc.right - rc.left;
@@ -1610,7 +1841,7 @@ static void DrawOwnedButton(LPDRAWITEMSTRUCT dis, BtnRole role)
         drawBorder = true;
     }
 
-    float radius = (float)(isTopBarBtn ? S(8) : ((role == ROLE_GHOST) ? S(6) : S(8)));
+    float radius = (float)(isTopBarBtn ? scale(8) : ((role == ROLE_GHOST) ? scale(6) : scale(8)));
     {
         Gdiplus::Graphics g(dc);
         g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
@@ -1639,7 +1870,7 @@ static void DrawOwnedButton(LPDRAWITEMSTRUCT dis, BtnRole role)
         }
         if (focused && !disabled) {
             RECT fr = btnRc;
-            InflateRect(&fr, -S(2), -S(2));
+            InflateRect(&fr, -scale(2), -scale(2));
             COLORREF ringCol = (role == ROLE_PRIMARY || activeDanger) ? g_pal.accentText : g_pal.accent;
             GpStrokeRoundRect(g, fr, radius - 1.5f, ringCol, 1.2f, 150);
         }
@@ -1663,7 +1894,7 @@ static void DrawOwnedButton(LPDRAWITEMSTRUCT dis, BtnRole role)
                     ctrlId == IDC_BTN_SETTINGS || ctrlId == IDC_BTN_TOPMOST ||
                     ctrlId == IDC_BTN_THEME);
 
-    HFONT font = (role == ROLE_PRIMARY && g_fontMedium) ? g_fontMedium :
+    HFONT font = (parent != g_hSettings && role == ROLE_PRIMARY && g_fontMedium) ? g_fontMedium :
                  (HFONT)SendMessageW(dis->hwndItem, WM_GETFONT, 0, 0);
     if (!font) font = g_font;
 
@@ -1671,22 +1902,22 @@ static void DrawOwnedButton(LPDRAWITEMSTRUCT dis, BtnRole role)
     SIZE lblSz{};
     GetTextExtentPoint32W(dc, label.c_str(), (int)label.size(), &lblSz);
 
-    int iconW   = hasIcon ? S(13) : 0;
-    int iconGap = hasIcon ? S(6)  : 0;
+    int iconW   = hasIcon ? scale(13) : 0;
+    int iconGap = hasIcon ? scale(6)  : 0;
 
     int badgeW = 0, badgeH = 0, badgeGap = 0;
     if (!badge.empty()) {
         SelectObject(dc, g_fontBadge ? g_fontBadge : g_fontSmall);
         SIZE bSz{};
         GetTextExtentPoint32W(dc, badge.c_str(), (int)badge.size(), &bSz);
-        badgeW   = bSz.cx + S(12);
-        badgeH   = S(19);
-        badgeGap = S(8);
+        badgeW   = bSz.cx + scale(12);
+        badgeH   = scale(19);
+        badgeGap = scale(8);
     }
 
     int totalW = iconW + iconGap + lblSz.cx + badgeGap + badgeW;
     int startX = (w - totalW) / 2;
-    if (startX < S(8)) startX = S(8);
+    if (startX < scale(8)) startX = scale(8);
     int pressDy = pressed ? 1 : 0;
 
     // 1) 图标
@@ -1704,7 +1935,7 @@ static void DrawOwnedButton(LPDRAWITEMSTRUCT dis, BtnRole role)
     SelectObject(dc, font);
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, fg);
-    RECT rLbl = { startX, pressDy, startX + lblSz.cx + S(2), h + pressDy };
+    RECT rLbl = { startX, pressDy, startX + lblSz.cx + scale(2), h + pressDy };
     DrawTextW(dc, label.c_str(), -1, &rLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     startX += lblSz.cx + badgeGap;
 
@@ -1716,12 +1947,12 @@ static void DrawOwnedButton(LPDRAWITEMSTRUCT dis, BtnRole role)
             Gdiplus::Graphics g(dc);
             g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
             if (role == ROLE_PRIMARY || activeDanger) {
-                GpFillRoundRect(g, rBadge, (float)S(4), RGB(255, 255, 255), 42);
-                GpStrokeRoundRect(g, rBadge, (float)S(4), RGB(255, 255, 255), 1.0f, 80);
+                GpFillRoundRect(g, rBadge, (float)scale(4), RGB(255, 255, 255), 42);
+                GpStrokeRoundRect(g, rBadge, (float)scale(4), RGB(255, 255, 255), 1.0f, 80);
             } else {
                 COLORREF bFill = (hot || pressed) ? g_pal.surface : g_pal.surfaceSub;
-                GpFillRoundRect(g, rBadge, (float)S(4), bFill, 255);
-                GpStrokeRoundRect(g, rBadge, (float)S(4),
+                GpFillRoundRect(g, rBadge, (float)scale(4), bFill, 255);
+                GpStrokeRoundRect(g, rBadge, (float)scale(4),
                                   (hot || pressed) ? g_pal.dangerBorder : g_pal.border, 1.0f, 220);
             }
         }
@@ -1736,6 +1967,7 @@ static void DrawOwnedButton(LPDRAWITEMSTRUCT dis, BtnRole role)
 
 static void DrawOwnedCheckbox(LPDRAWITEMSTRUCT dis)
 {
+    auto scale = [dpi = GetParent(dis->hwndItem) == g_hSettings ? g_settingsDpi : g_dpi](int v) { return MulDiv(v, dpi, 96); };
     HDC targetDc = dis->hDC;
     RECT rc = dis->rcItem;
     int w = rc.right - rc.left;
@@ -1755,8 +1987,8 @@ static void DrawOwnedCheckbox(LPDRAWITEMSTRUCT dis)
 
     RECT pillRc = { 0, 1, w, h - 1 };
     float pillR = (float)(h - 2) * 0.5f;
-    int dotD = S(14);
-    int dotX = S(8);
+    int dotD = scale(14);
+    int dotX = scale(8);
     int dotY = (h - dotD) / 2;
 
     {
@@ -1810,7 +2042,7 @@ static void DrawOwnedCheckbox(LPDRAWITEMSTRUCT dis)
     HFONT font = (HFONT)SendMessageW(dis->hwndItem, WM_GETFONT, 0, 0);
     HGDIOBJ oldFont = font ? SelectObject(dc, font) : nullptr;
 
-    RECT tr = { dotX + dotD + S(6), 0, w - S(8), h };
+    RECT tr = { dotX + dotD + scale(6), 0, w - scale(8), h };
     DrawTextW(dc, text, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     if (oldFont) SelectObject(dc, oldFont);
@@ -1928,29 +2160,19 @@ static void ApplySettings(HWND hDlg)
 static LRESULT CALLBACK SettingsProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
+    case WM_DPICHANGED:
     case WM_CREATE: {
-        HDC hdc = GetDC(hWnd);
-        int dpi = GetDeviceCaps(hdc, LOGPIXELSY);
-        ReleaseDC(hWnd, hdc);
-        if (dpi <= 0) dpi = 96;
+        bool resizing = msg == WM_DPICHANGED;
+        int dpi = resizing ? HIWORD(wp) : WindowDpi(hWnd);
+        g_settingsDpi = dpi;
+        if (resizing) ApplyDpiRect(hWnd, lp);
+        HFONT old[] = { g_setFont, g_setFontMedium, g_setFontSmall, g_setFontMono };
         auto D = [dpi](int v) { return MulDiv(v, dpi, 96); };
 
-        g_setFont = CreateFontW(-MulDiv(95, dpi, 720), 0, 0, 0, FW_NORMAL,
-                                FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
-        g_setFontMedium = CreateFontW(-MulDiv(95, dpi, 720), 0, 0, 0, FW_SEMIBOLD,
-                                      FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                      OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                      DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
-        g_setFontSmall = CreateFontW(-MulDiv(85, dpi, 720), 0, 0, 0, FW_NORMAL,
-                                     FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                     OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                     DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
-        g_setFontMono = CreateFontW(-MulDiv(10, dpi, 72), 0, 0, 0, FW_SEMIBOLD,
-                                    FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                    OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                    DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+        g_setFont       = CreateAppFont(95,  dpi, FW_NORMAL);
+        g_setFontMedium = CreateAppFont(95,  dpi, FW_SEMIBOLD);
+        g_setFontSmall  = CreateAppFont(85,  dpi, FW_NORMAL);
+        g_setFontMono   = CreateAppFont(100, dpi, FW_SEMIBOLD, true);
 
         RECT crc{};
         GetClientRect(hWnd, &crc);
@@ -1975,27 +2197,38 @@ static LRESULT CALLBACK SettingsProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
         if (editH > boxH - D(6)) editH = boxH - D(6);
         int editOffY = (boxH - editH) / 2;
 
-        HWND lblStart = CreateWindowExW(0, L"STATIC", L"开始输入",
+        // 跨屏时保留原控件及尚未确认的快捷键和复选状态。
+        auto place = [hWnd, resizing](LPCWSTR cls, LPCWSTR text, DWORD style,
+                                      int x, int y, int w, int h, int id) {
+            if (!resizing)
+                return CreateWindowExW(0, cls, text, style, x, y, w, h, hWnd,
+                                       (HMENU)(INT_PTR)id, g_hInst, nullptr);
+            HWND child = GetDlgItem(hWnd, id);
+            MoveWindow(child, x, y, w, h, FALSE);
+            return child;
+        };
+
+        HWND lblStart = place(L"STATIC", L"开始输入",
             WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE,
             m + D(16), g_setLayout.rcBoxStart.top, D(84), boxH,
-            hWnd, (HMENU)IDC_LBL_START, g_hInst, nullptr);
+            IDC_LBL_START);
 
-        g_hBoxStart = CreateWindowExW(0, L"EDIT", L"",
+        g_hBoxStart = place(L"EDIT", L"",
             WS_CHILD | WS_VISIBLE | ES_READONLY | ES_CENTER | WS_TABSTOP,
             g_setLayout.rcBoxStart.left + D(8), g_setLayout.rcBoxStart.top + editOffY,
-            boxW - D(16), editH, hWnd, (HMENU)IDC_BOX_START, g_hInst, nullptr);
+            boxW - D(16), editH, IDC_BOX_START);
 
-        HWND lblStop = CreateWindowExW(0, L"STATIC", L"停止输入",
+        HWND lblStop = place(L"STATIC", L"停止输入",
             WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE,
             m + D(16), g_setLayout.rcBoxStop.top, D(84), boxH,
-            hWnd, (HMENU)IDC_LBL_STOP, g_hInst, nullptr);
+            IDC_LBL_STOP);
 
-        g_hBoxStop = CreateWindowExW(0, L"EDIT", L"",
+        g_hBoxStop = place(L"EDIT", L"",
             WS_CHILD | WS_VISIBLE | ES_READONLY | ES_CENTER | WS_TABSTOP,
             g_setLayout.rcBoxStop.left + D(8), g_setLayout.rcBoxStop.top + editOffY,
-            boxW - D(16), editH, hWnd, (HMENU)IDC_BOX_STOP, g_hInst, nullptr);
+            boxW - D(16), editH, IDC_BOX_STOP);
 
-        HWND tip = CreateWindowExW(0, L"STATIC",
+        HWND tip = place(L"STATIC",
             L"点击上方快捷键框后直接按下按键即可设置：\r\n"
             L"· 支持单键（F1–F24、Pause、PrtSc、媒体键）及组合键（如 Alt+F8、Ctrl+Shift+F9）\r\n"
             L"· Backspace / Delete 禁用热键；字符键须搭配修饰键以防干扰正常打字",
@@ -2003,26 +2236,26 @@ static LRESULT CALLBACK SettingsProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
             g_setLayout.rcTipBox.left + D(10), g_setLayout.rcTipBox.top + D(8),
             (g_setLayout.rcTipBox.right - g_setLayout.rcTipBox.left) - D(20),
             (g_setLayout.rcTipBox.bottom - g_setLayout.rcTipBox.top) - D(14),
-            hWnd, (HMENU)IDC_SET_TIP, g_hInst, nullptr);
+            IDC_SET_TIP);
 
-        HWND chkHumanize = CreateWindowExW(0, L"BUTTON", L"拟人化节奏（逐字输入、带自然停顿）",
+        HWND chkHumanize = place(L"BUTTON", L"拟人化节奏（逐字输入、带自然停顿）",
             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | BS_AUTOCHECKBOX | WS_TABSTOP,
             m + D(14), g_setLayout.rcAdvCard.top + D(10), D(286), D(28),
-            hWnd, (HMENU)IDC_CHK_HUMANIZE, g_hInst, nullptr);
+            IDC_CHK_HUMANIZE);
 
         int btnY = D(312);
         int btnH = D(34);
-        HWND btnDefault = CreateWindowExW(0, L"BUTTON", L"恢复默认",
+        HWND btnDefault = place(L"BUTTON", L"恢复默认",
             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
-            m, btnY, D(96), btnH, hWnd, (HMENU)IDC_BTN_DEFAULT, g_hInst, nullptr);
+            m, btnY, D(96), btnH, IDC_BTN_DEFAULT);
 
-        HWND btnCancel = CreateWindowExW(0, L"BUTTON", L"取消",
+        HWND btnCancel = place(L"BUTTON", L"取消",
             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
-            cw - m - D(88) - D(8) - D(88), btnY, D(88), btnH, hWnd, (HMENU)IDCANCEL, g_hInst, nullptr);
+            cw - m - D(88) - D(8) - D(88), btnY, D(88), btnH, IDCANCEL);
 
-        HWND btnOk = CreateWindowExW(0, L"BUTTON", L"确定",
+        HWND btnOk = place(L"BUTTON", L"确定",
             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | BS_DEFPUSHBUTTON | WS_TABSTOP,
-            cw - m - D(88), btnY, D(88), btnH, hWnd, (HMENU)IDOK, g_hInst, nullptr);
+            cw - m - D(88), btnY, D(88), btnH, IDOK);
 
         SendMessageW(lblStart,    WM_SETFONT, (WPARAM)g_setFont,      TRUE);
         SendMessageW(lblStop,     WM_SETFONT, (WPARAM)g_setFont,      TRUE);
@@ -2033,6 +2266,12 @@ static LRESULT CALLBACK SettingsProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
         SendMessageW(btnDefault,  WM_SETFONT, (WPARAM)g_setFont,      TRUE);
         SendMessageW(btnOk,       WM_SETFONT, (WPARAM)g_setFontMedium,TRUE);
         SendMessageW(btnCancel,   WM_SETFONT, (WPARAM)g_setFont,      TRUE);
+
+        if (resizing) {
+            for (HFONT font : old) if (font) DeleteObject(font);
+            RedrawWindow(hWnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+            return 0;
+        }
 
         SubclassEdit(g_hBoxStart);
         SubclassEdit(g_hBoxStop);
@@ -2102,6 +2341,7 @@ static LRESULT CALLBACK SettingsProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
         return 1;
 
     case WM_PAINT: {
+        auto scale = [dpi = g_settingsDpi](int v) { return MulDiv(v, dpi, 96); };
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(hWnd, &ps);
         RECT rc{};
@@ -2117,24 +2357,24 @@ static LRESULT CALLBACK SettingsProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
             g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
 
             // 卡片 1 & 2
-            GpDrawCard(g, g_setLayout.rcHotkeyCard, (float)S(12), g_pal.surface, false);
-            GpDrawCard(g, g_setLayout.rcAdvCard,    (float)S(12), g_pal.surface, false);
+            GpDrawCard(g, g_setLayout.rcHotkeyCard, (float)scale(12), g_pal.surface, false);
+            GpDrawCard(g, g_setLayout.rcAdvCard,    (float)scale(12), g_pal.surface, false);
 
             // 两个快捷键捕获框外框
             bool f1 = g_hBoxStart && GetPropW(g_hBoxStart, L"AutoTyperFocused") != nullptr;
             bool f2 = g_hBoxStop  && GetPropW(g_hBoxStop,  L"AutoTyperFocused") != nullptr;
-            GpFillRoundRect(g, g_setLayout.rcBoxStart, (float)S(7),
+            GpFillRoundRect(g, g_setLayout.rcBoxStart, (float)scale(7),
                             f1 ? g_pal.accentSoft : g_pal.surface, 255);
-            GpStrokeRoundRect(g, g_setLayout.rcBoxStart, (float)S(7),
+            GpStrokeRoundRect(g, g_setLayout.rcBoxStart, (float)scale(7),
                               f1 ? g_pal.accent : g_pal.border, f1 ? 1.5f : 1.0f, 255);
 
-            GpFillRoundRect(g, g_setLayout.rcBoxStop, (float)S(7),
+            GpFillRoundRect(g, g_setLayout.rcBoxStop, (float)scale(7),
                             f2 ? g_pal.accentSoft : g_pal.surface, 255);
-            GpStrokeRoundRect(g, g_setLayout.rcBoxStop, (float)S(7),
+            GpStrokeRoundRect(g, g_setLayout.rcBoxStop, (float)scale(7),
                               f2 ? g_pal.accent : g_pal.border, f2 ? 1.5f : 1.0f, 255);
 
             // 提示说明浅底子框
-            GpFillRoundRect(g, g_setLayout.rcTipBox, (float)S(7), g_pal.surfaceSub, 255);
+            GpFillRoundRect(g, g_setLayout.rcTipBox, (float)scale(7), g_pal.surfaceSub, 255);
         }
 
         // 卡片 1 标题
@@ -2142,10 +2382,10 @@ static LRESULT CALLBACK SettingsProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
         SetTextColor(dc, g_pal.text);
         HGDIOBJ oldF = SelectObject(dc, g_setFontMedium ? g_setFontMedium : g_font);
         RECT rTitle = {
-            g_setLayout.rcHotkeyCard.left + S(16),
-            g_setLayout.rcHotkeyCard.top + S(12),
-            g_setLayout.rcHotkeyCard.right - S(16),
-            g_setLayout.rcHotkeyCard.top + S(36)
+            g_setLayout.rcHotkeyCard.left + scale(16),
+            g_setLayout.rcHotkeyCard.top + scale(12),
+            g_setLayout.rcHotkeyCard.right - scale(16),
+            g_setLayout.rcHotkeyCard.top + scale(36)
         };
         DrawTextW(dc, L"全局快捷键", -1, &rTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         if (oldF) SelectObject(dc, oldF);
@@ -2231,7 +2471,11 @@ static void ShowSettings(HWND owner)
     RECT wr = { 0, 0, S(464), S(362) };
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
     DWORD exStyle = WS_EX_DLGMODALFRAME;
-    AdjustWindowRectEx(&wr, style, FALSE, exStyle);
+    using AdjustFn = BOOL (WINAPI*)(LPRECT, DWORD, BOOL, DWORD, UINT);
+    auto adjust = reinterpret_cast<AdjustFn>(
+        GetProcAddress(GetModuleHandleW(L"user32.dll"), "AdjustWindowRectExForDpi"));
+    if (!adjust || !adjust(&wr, style, FALSE, exStyle, g_dpi))
+        AdjustWindowRectEx(&wr, style, FALSE, exStyle);
     int w = wr.right - wr.left;
     int h = wr.bottom - wr.top;
 
@@ -2611,7 +2855,6 @@ static void ApplyLiveTheme(HWND hWnd)
     ApplyThemePalette();
     if (hWnd) {
         ApplyWindowChrome(hWnd, g_dark);
-        ApplyDarkScrollbar(g_hEdit);
         if (g_hBtnTheme) SetWindowTextW(g_hBtnTheme, g_dark ? L"浅色" : L"深色");
         RedrawWindow(hWnd, nullptr, nullptr,
                      RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
@@ -2694,12 +2937,21 @@ static void Layout(HWND hWnd)
     MoveWindow(g_hBtnLoad,  loadX,  toolY, loadW,  toolH, TRUE);
     MoveWindow(g_hBtnClear, clearX, toolY, clearW, toolH, TRUE);
 
-    // 主编辑框（内嵌于编辑卡片内，四周留足呼吸感）
+    // 主编辑框（内嵌于编辑卡片内，右侧预留自定义滚动条通道）
+    int scrollW = S(12);
     int editX = g_layout.rcEditorCard.left + S(14);
     int editY = g_layout.rcEditorHeader.bottom + S(8);
-    int editW = cardW - S(22);
+    int editW = std::max(S(60), cardW - S(14) - scrollW - S(6));
     int editH = std::max(S(60), (int)(g_layout.rcEditorCard.bottom - S(10) - editY));
+    g_layout.rcEditScroll = {
+        g_layout.rcEditorCard.right - scrollW - S(3),
+        editY + S(2),
+        g_layout.rcEditorCard.right - S(3),
+        editY + editH - S(2)
+    };
     MoveWindow(g_hEdit, editX, editY, editW, editH, TRUE);
+    g_sbLastFirst = -1;
+    g_sbLastTotal = -1;
 
     // 控制卡片第 1 行：一体化数值胶囊 + 现代开关胶囊
     int row1Y   = ctrlTop + S(13);
@@ -2800,6 +3052,9 @@ static void PaintMainCanvas(HWND hWnd, HDC hdc)
                        (float)(g_layout.rcEditorCard.left + S(1)), ly,
                        (float)(g_layout.rcEditorCard.right - S(1)), ly);
         }
+
+        // 编辑区自定义主题滚动条（仅内容溢出时显示）
+        PaintEditScrollbar(g);
 
         // 3) 底部控制坞卡片
         GpDrawCard(g, g_layout.rcCtrlCard, (float)S(12), g_pal.surface, false);
@@ -2940,67 +3195,45 @@ static void PaintMainCanvas(HWND hWnd, HDC hdc)
     db.flush();
 }
 
+static void CreateMainFonts()
+{
+    g_font           = CreateAppFont(98,  g_dpi, FW_NORMAL);
+    g_fontTitle      = CreateAppFont(120, g_dpi, FW_SEMIBOLD);
+    g_fontMedium     = CreateAppFont(98,  g_dpi, FW_SEMIBOLD);
+    g_fontSmall      = CreateAppFont(88,  g_dpi, FW_NORMAL);
+    g_fontBadge      = CreateAppFont(82,  g_dpi, FW_SEMIBOLD, true);
+    g_fontEdit       = CreateAppFont(105, g_dpi, FW_NORMAL);
+    g_fontNum        = CreateAppFont(98,  g_dpi, FW_SEMIBOLD, true);
+    g_fontUnit       = CreateAppFont(82,  g_dpi, FW_NORMAL,   true);
+    g_countFont      = CreateAppFont(240, g_dpi, FW_BOLD,     true);
+    g_countFontSmall = CreateAppFont(108, g_dpi, FW_NORMAL);
+    g_countFontSub   = CreateAppFont(88,  g_dpi, FW_NORMAL);
+}
+
+static void ApplyControlFonts()
+{
+    HWND normFontCtls[] = { g_hSpeedLbl, g_hCdLbl,
+                            g_hBtnStart, g_hBtnStop, g_hBtnSettings };
+    for (HWND h : normFontCtls) ApplyFont(h);
+
+    SendMessageW(g_hEdit,       WM_SETFONT, (WPARAM)g_fontEdit,  TRUE);
+    SendMessageW(g_hSpeed,      WM_SETFONT, (WPARAM)g_fontNum,   TRUE);
+    SendMessageW(g_hCd,         WM_SETFONT, (WPARAM)g_fontNum,   TRUE);
+    SendMessageW(g_hChkEnglish, WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
+    SendMessageW(g_hChkRestore, WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
+    SendMessageW(g_hChkEnter,   WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
+    SendMessageW(g_hBtnLoad,    WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
+    SendMessageW(g_hBtnClear,   WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
+    SendMessageW(g_hBtnTopmost, WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
+    SendMessageW(g_hBtnTheme,   WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
+    SendMessageW(g_hStatus,     WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
+    SendMessageW(g_hRepo,       WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
+}
+
 static void CreateControls(HWND hWnd)
 {
-    HDC hdc = GetDC(hWnd);
-    g_dpi = GetDeviceCaps(hdc, LOGPIXELSY);
-    ReleaseDC(hWnd, hdc);
-    if (g_dpi <= 0) g_dpi = 96;
-
-    g_font = CreateFontW(-MulDiv(95, g_dpi, 720), 0, 0, 0, FW_NORMAL,
-                         FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                         OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                         DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
-
-    g_fontTitle = CreateFontW(-MulDiv(115, g_dpi, 720), 0, 0, 0, FW_SEMIBOLD,
-                              FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                              OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                              DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
-
-    g_fontMedium = CreateFontW(-MulDiv(95, g_dpi, 720), 0, 0, 0, FW_SEMIBOLD,
-                               FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                               OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                               DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
-
-    g_fontSmall = CreateFontW(-MulDiv(85, g_dpi, 720), 0, 0, 0, FW_NORMAL,
-                              FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                              OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                              DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
-
-    g_fontBadge = CreateFontW(-MulDiv(80, g_dpi, 720), 0, 0, 0, FW_SEMIBOLD,
-                              FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                              OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                              DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-
-    g_fontEdit = CreateFontW(-MulDiv(10, g_dpi, 72), 0, 0, 0, FW_NORMAL,
-                             FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                             OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                             DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
-
-    g_fontNum = CreateFontW(-MulDiv(95, g_dpi, 720), 0, 0, 0, FW_SEMIBOLD,
-                            FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                            OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                            DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-
-    g_fontUnit = CreateFontW(-MulDiv(80, g_dpi, 720), 0, 0, 0, FW_NORMAL,
-                             FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                             OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                             DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-
-    g_countFont = CreateFontW(-MulDiv(24, g_dpi, 72), 0, 0, 0, FW_BOLD,
-                              FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                              OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                              DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-
-    g_countFontSmall = CreateFontW(-MulDiv(105, g_dpi, 720), 0, 0, 0, FW_NORMAL,
-                                   FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                   OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                   DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
-
-    g_countFontSub = CreateFontW(-MulDiv(85, g_dpi, 720), 0, 0, 0, FW_NORMAL,
-                                 FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                 OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                 DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+    g_dpi = WindowDpi(hWnd);
+    CreateMainFonts();
 
     g_hHint = CreateWindowExW(0, L"STATIC",
         L"1 粘贴文本或载入文件 → 2 点开始输入 / F9 → 3 在倒计时内切到目标窗口自动键入。",
@@ -3009,7 +3242,7 @@ static void CreateControls(HWND hWnd)
     // 注意：g_hEdit 必须保持为第一个创建的 EDIT 子控件，兼容测试脚本 FindWindowExW("Edit")
     g_hEdit = CreateWindowExW(0, L"EDIT",
         L"",
-        WS_CHILD | WS_VISIBLE | WS_VSCROLL |
+        WS_CHILD | WS_VISIBLE |
         ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_TABSTOP,
         0, 0, 0, 0, hWnd, (HMENU)IDC_EDIT, g_hInst, nullptr);
     SendMessageW(g_hEdit, EM_SETLIMITTEXT, (WPARAM)0x7FFFFFFE, 0);
@@ -3071,7 +3304,7 @@ static void CreateControls(HWND hWnd)
         WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
         0, 0, 0, 0, hWnd, (HMENU)IDC_BTN_THEME, g_hInst, nullptr);
 
-    g_hRepo = CreateWindowExW(0, L"STATIC", L"v1.2.0",
+    g_hRepo = CreateWindowExW(0, L"STATIC", L"v1.2.1",
         WS_CHILD | WS_VISIBLE | SS_RIGHT | SS_NOTIFY,
         0, 0, 0, 0, hWnd, (HMENU)IDC_REPO, g_hInst, nullptr);
 
@@ -3079,23 +3312,7 @@ static void CreateControls(HWND hWnd)
         WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS,
         0, 0, 0, 0, hWnd, (HMENU)IDC_STATUS, g_hInst, nullptr);
 
-    HWND normFontCtls[] = { g_hSpeedLbl, g_hCdLbl,
-                            g_hBtnStart, g_hBtnStop, g_hBtnSettings };
-    for (HWND h : normFontCtls) ApplyFont(h);
-
-    SendMessageW(g_hEdit,       WM_SETFONT, (WPARAM)g_fontEdit,  TRUE);
-    SendMessageW(g_hSpeed,      WM_SETFONT, (WPARAM)g_fontNum,   TRUE);
-    SendMessageW(g_hCd,         WM_SETFONT, (WPARAM)g_fontNum,   TRUE);
-    SendMessageW(g_hChkEnglish, WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
-    SendMessageW(g_hChkRestore, WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
-    SendMessageW(g_hChkEnter,   WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
-    SendMessageW(g_hBtnLoad,    WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
-    SendMessageW(g_hBtnClear,   WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
-    SendMessageW(g_hBtnTopmost, WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
-    SendMessageW(g_hBtnTheme,   WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
-    SendMessageW(g_hStatus,     WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
-    SendMessageW(g_hRepo,       WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
-
+    ApplyControlFonts();
     SubclassHintBar(g_hHint);
     SubclassVersionLabel(g_hRepo);
 
@@ -3124,6 +3341,7 @@ static void CreateControls(HWND hWnd)
 static void UpdateCharCount()
 {
     UpdateHeaderCharStats();
+    SyncEditScrollbar(true);
     if (g_hEdit) InvalidateRect(g_hEdit, nullptr, FALSE);
     int len = GetWindowTextLengthW(g_hEdit);
     wchar_t msg[96];
@@ -3175,6 +3393,23 @@ static LRESULT CALLBACK MainProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_LBUTTONDOWN: {
         POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+        if (PtInRect(&g_layout.rcEditScroll, pt)) {
+            EditScrollInfo info = CalcEditScrollInfo();
+            if (info.visible) {
+                g_sbDragging = true;
+                g_sbHover    = true;
+                SetCapture(hWnd);
+                if (pt.y >= info.rcThumb.top && pt.y <= info.rcThumb.bottom) {
+                    g_sbDragOffsetY = pt.y - info.rcThumb.top;
+                } else {
+                    int thumbH = info.rcThumb.bottom - info.rcThumb.top;
+                    g_sbDragOffsetY = thumbH / 2;
+                    ScrollEditToThumbTop(pt.y - g_sbDragOffsetY);
+                }
+                InvalidateEditScrollbar();
+                return 0;
+            }
+        }
         if (PtInRect(&g_layout.rcSpeedPill, pt)) {
             SetFocus(g_hSpeed);
             SendMessageW(g_hSpeed, EM_SETSEL, 0, -1);
@@ -3190,6 +3425,74 @@ static LRESULT CALLBACK MainProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
         break;
+    }
+
+    case WM_MOUSEMOVE: {
+        POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+        if (g_sbDragging) {
+            ScrollEditToThumbTop(pt.y - g_sbDragOffsetY);
+            return 0;
+        }
+        bool over = PtInRect(&g_layout.rcEditScroll, pt) != FALSE;
+        if (over) {
+            TRACKMOUSEEVENT tme{};
+            tme.cbSize = sizeof(tme);
+            tme.dwFlags = TME_LEAVE;
+            tme.hwndTrack = hWnd;
+            TrackMouseEvent(&tme);
+        }
+        if (over != g_sbHover) {
+            g_sbHover = over;
+            InvalidateEditScrollbar();
+        }
+        break;
+    }
+
+    case WM_MOUSELEAVE:
+        if (g_sbHover) {
+            g_sbHover = false;
+            InvalidateEditScrollbar();
+        }
+        return 0;
+
+    case WM_LBUTTONUP:
+        if (g_sbDragging) {
+            g_sbDragging = false;
+            ReleaseCapture();
+            InvalidateEditScrollbar();
+            return 0;
+        }
+        break;
+
+    case WM_CAPTURECHANGED:
+        if (g_sbDragging) {
+            g_sbDragging = false;
+            InvalidateEditScrollbar();
+        }
+        return 0;
+
+    case WM_MOUSEWHEEL: {
+        POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+        ScreenToClient(hWnd, &pt);
+        if (PtInRect(&g_layout.rcEditorCard, pt) && g_hEdit) {
+            SendMessageW(g_hEdit, WM_MOUSEWHEEL, wp, lp);
+            return 0;
+        }
+        break;
+    }
+
+    case WM_DPICHANGED: {
+        HFONT old[] = { g_font, g_fontTitle, g_fontMedium, g_fontSmall, g_fontBadge,
+                        g_fontEdit, g_fontNum, g_fontUnit, g_countFont,
+                        g_countFontSmall, g_countFontSub };
+        g_dpi = HIWORD(wp);
+        CreateMainFonts();
+        ApplyControlFonts();
+        for (HFONT font : old) if (font) DeleteObject(font);
+        ApplyDpiRect(hWnd, lp);
+        Layout(hWnd);
+        RedrawWindow(hWnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+        return 0;
     }
 
     case WM_SIZE:
@@ -3453,6 +3756,8 @@ static int RunGui(int nCmdShow)
     Gdiplus::GdiplusStartupInput gdipIn;
     Gdiplus::GdiplusStartup(&g_gdipToken, &gdipIn, nullptr);
 
+    LoadEmbeddedFont();
+
     INITCOMMONCONTROLSEX icc;
     icc.dwSize = sizeof(icc);
     icc.dwICC = ICC_STANDARD_CLASSES;
@@ -3479,6 +3784,7 @@ static int RunGui(int nCmdShow)
     wc.hbrBackground = nullptr;
     wc.lpszClassName = kMainClass;
     if (!RegisterClassExW(&wc)) {
+        UnloadEmbeddedFont();
         if (g_gdipToken) Gdiplus::GdiplusShutdown(g_gdipToken);
         return 1;
     }
@@ -3507,6 +3813,7 @@ static int RunGui(int nCmdShow)
         x, y, w, h,
         nullptr, nullptr, g_hInst, nullptr);
     if (!hWnd) {
+        UnloadEmbeddedFont();
         if (g_gdipToken) Gdiplus::GdiplusShutdown(g_gdipToken);
         return 1;
     }
@@ -3531,6 +3838,7 @@ static int RunGui(int nCmdShow)
     if (g_countFont)      DeleteObject(g_countFont);
     if (g_countFontSmall) DeleteObject(g_countFontSmall);
     if (g_countFontSub)   DeleteObject(g_countFontSub);
+    UnloadEmbeddedFont();
     if (g_gdipToken)      Gdiplus::GdiplusShutdown(g_gdipToken);
     return 0;
 }
